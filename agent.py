@@ -1,6 +1,8 @@
 """One offline proposal per step. No SDK or ADB dependencies."""
+from dataclasses import replace
+
 from domain import Act, Policy, Verdict
-from gate import audit, decide, parse
+from gate import audit, decide, locate, parse
 from privacy import request_body
 from scope import resolve
 
@@ -47,28 +49,43 @@ class Session:
         if cmd.act in (Act.ASK, Act.DONE):
             return "ask" if cmd.act == Act.ASK else "unverified"
 
-        def unchanged():
-            fresh = self.device._observe(scope)
-            return fresh.package == screen.package and fresh.nodes == screen.nodes
-
-        if not unchanged():
-            return "replan"
         verdict = decide(scope, screen, cmd)
         if verdict == Verdict.BLOCK:
             return "blocked"
+        target = next((n for n in screen.nodes if n.id == cmd.node_id), None)
+
+        def refresh():
+            # The device rejects dialogs and untrusted windows before returning.
+            fresh = self.device._observe(scope)
+            if fresh.package != screen.package:
+                return None
+            current = replace(cmd, obs_id=fresh.obs_id)
+            if target:
+                found = locate(fresh, target)
+                if found is None:
+                    return None
+                current = replace(current, node_id=found.id)
+            elif fresh.nodes != screen.nodes:
+                return None
+            return current if decide(scope, fresh, current) == verdict else None
+
+        current = refresh()
+        if current is None:
+            return "replan"
         if verdict == Verdict.CONFIRM:
             outcome = "interrupted"
             try:
-                question = (f"{scope.package} / {scope.target} at "
-                            f"{screen.nodes[cmd.node_id-1].bounds}: {scope.effect}?")
+                question = (f"{scope.package} / {scope.goal} — tap {target.label!r} "
+                            f"({target.role}, {target.resource_id!r}, {target.bounds})?")
                 if self.confirm(question) is not True:
                     outcome = "denied"
                     return "blocked"
                 outcome = "invalidated"
-                if not unchanged():
+                current = refresh()
+                if current is None:
                     return "replan"
                 outcome = "approved"
             finally:
-                audit(self.log, scope, screen.obs_id, outcome)
-        self.device._perform(cmd)
+                audit(self.log, scope, screen.obs_id, outcome, target)
+        self.device._perform(current)
         return "executed"

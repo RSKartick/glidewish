@@ -29,6 +29,13 @@ def read_json(name):
     return json.loads((ROOT / name).read_text(encoding="utf-8"))
 
 
+def permitted(scope):
+    # A configuration edit may revoke access, never grant it mid-task.
+    if scope.policy == Policy.BLOCKED:
+        return False
+    return policy_for(scope.package, read_json("config.json")) == scope.policy
+
+
 def resolve(goal):
     matches = [t for t in read_json("tasks.json") if t["goal"] == goal]
     if len(matches) != 1:
@@ -47,7 +54,7 @@ def resolve(goal):
         actions.add(Act.TYPE)
         caps |= Cap.TYPE
     taps = task.pop("allow_taps")
-    if type(taps) is not list or any(t != task["target"] for t in taps):
+    if type(taps) is not list or any(type(t) is not str or not t.strip() for t in taps):
         raise ValueError("Invalid task tap target")
     return Scope(task_id=task.pop("id"), **task, allow_taps=frozenset(taps),
                  actions=frozenset(actions), caps=caps, role=role,

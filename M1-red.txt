@@ -1,0 +1,322 @@
+test_adjacent_values (test_m1.Tests.test_adjacent_values) ... FAIL
+test_allowlisted_and_blank (test_m1.Tests.test_allowlisted_and_blank) ... FAIL
+test_ask_before_read_and_draft_only (test_m1.Tests.test_ask_before_read_and_draft_only) ... ok
+test_block_precedes_allowlist_and_confirmation (test_m1.Tests.test_block_precedes_allowlist_and_confirmation) ... ok
+test_blocked_device (test_m1.Tests.test_blocked_device) ... FAIL
+test_blocked_gate (test_m1.Tests.test_blocked_gate) ... FAIL
+test_blocked_privacy (test_m1.Tests.test_blocked_privacy) ... FAIL
+test_card_length_and_checksum (test_m1.Tests.test_card_length_and_checksum) ... FAIL
+test_change_before_or_during_approval (test_m1.Tests.test_change_before_or_during_approval) ... ok
+test_changed_label_same_resource (test_m1.Tests.test_changed_label_same_resource) ... FAIL
+test_confirmation_audit_and_no_learning (test_m1.Tests.test_confirmation_audit_and_no_learning) ... ok
+test_dates_prices (test_m1.Tests.test_dates_prices) ... 
+  test_dates_prices (test_m1.Tests.test_dates_prices) (value='2026-12-25') ... FAIL
+  test_dates_prices (test_m1.Tests.test_dates_prices) (value='25.12.2026') ... FAIL
+  test_dates_prices (test_m1.Tests.test_dates_prices) (value='$12345678.90') ... FAIL
+test_directions (test_m1.Tests.test_directions) ... ok
+test_first_retry_history_error_and_password (test_m1.Tests.test_first_retry_history_error_and_password) ... ok
+test_foreground_denied_before_read (test_m1.Tests.test_foreground_denied_before_read) ... ok
+test_interrupted_confirmation_logged (test_m1.Tests.test_interrupted_confirmation_logged) ... ok
+test_limits_preserve_target (test_m1.Tests.test_limits_preserve_target) ... ok
+test_local_capabilities (test_m1.Tests.test_local_capabilities) ... ok
+test_malformed_stale_unsupported (test_m1.Tests.test_malformed_stale_unsupported) ... ok
+test_missing_type_permission (test_m1.Tests.test_missing_type_permission) ... ok
+test_multiple_allowed_targets (test_m1.Tests.test_multiple_allowed_targets) ... ERROR
+test_multiple_targets_real_label_and_audit (test_m1.Tests.test_multiple_targets_real_label_and_audit) ... FAIL
+test_nested_context (test_m1.Tests.test_nested_context) ... ok
+test_no_execution_if_audit_fails (test_m1.Tests.test_no_execution_if_audit_fails) ... ok
+test_partial_nonclickable_cover (test_m1.Tests.test_partial_nonclickable_cover) ... FAIL
+test_password_assignment (test_m1.Tests.test_password_assignment) ... 
+  test_password_assignment (test_m1.Tests.test_password_assignment) (sep=':') ... FAIL
+  test_password_assignment (test_m1.Tests.test_password_assignment) (sep=' =') ... FAIL
+test_phone_limits (test_m1.Tests.test_phone_limits) ... FAIL
+test_rebind_after_unrelated_changes (test_m1.Tests.test_rebind_after_unrelated_changes) ... FAIL
+test_scope_exact_immutable (test_m1.Tests.test_scope_exact_immutable) ... ok
+test_search_exact_arguments (test_m1.Tests.test_search_exact_arguments) ... ok
+test_sensitive_keyword_anywhere (test_m1.Tests.test_sensitive_keyword_anywhere) ... 
+  test_sensitive_keyword_anywhere (test_m1.Tests.test_sensitive_keyword_anywhere) (term='OTP') ... FAIL
+  test_sensitive_keyword_anywhere (test_m1.Tests.test_sensitive_keyword_anywhere) (term='pin') ... FAIL
+  test_sensitive_keyword_anywhere (test_m1.Tests.test_sensitive_keyword_anywhere) (term='code') ... FAIL
+  test_sensitive_keyword_anywhere (test_m1.Tests.test_sensitive_keyword_anywhere) (term='Passcode') ... FAIL
+  test_sensitive_keyword_anywhere (test_m1.Tests.test_sensitive_keyword_anywhere) (term='CVV') ... FAIL
+test_target_change_or_dialog_after_yes (test_m1.Tests.test_target_change_or_dialog_after_yes) ... ok
+test_unlisted_blank_confirm (test_m1.Tests.test_unlisted_blank_confirm) ... ERROR
+test_untrusted_instruction_password_or_ambiguous (test_m1.Tests.test_untrusted_instruction_password_or_ambiguous) ... ok
+test_unverified_done_and_interrupt (test_m1.Tests.test_unverified_done_and_interrupt) ... ok
+test_window_and_dialog (test_m1.Tests.test_window_and_dialog) ... ok
+
+======================================================================
+ERROR: test_multiple_allowed_targets (test_m1.Tests.test_multiple_allowed_targets)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 214, in test_multiple_allowed_targets
+    self.run_cmd(self.session(frame(node("Find", "query"))), status="executed")
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 41, in session
+    return Session(TASKS[task-1]["goal"], self.device,
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\agent.py", line 14, in __init__
+    self.scope = resolve(goal)
+                 ^^^^^^^^^^^^^
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\scope.py", line 51, in resolve
+    raise ValueError("Invalid task tap target")
+ValueError: Invalid task tap target
+
+======================================================================
+ERROR: test_unlisted_blank_confirm (test_m1.Tests.test_unlisted_blank_confirm)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 219, in test_unlisted_blank_confirm
+    self.assertIn("query", self.questions[0])
+                           ~~~~~~~~~~~~~~^^^
+IndexError: list index out of range
+
+======================================================================
+FAIL: test_adjacent_values (test_m1.Tests.test_adjacent_values)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 197, in test_adjacent_values
+    self.assertEqual(clean("2026-12-25 5551234567 $12.99"), "2026-12-25 [redacted] $12.99")
+AssertionError: '[redacted] $12.99' != '2026-12-25 [redacted] $12.99'
+- [redacted] $12.99
++ 2026-12-25 [redacted] $12.99
+? +++++++++++
+
+
+======================================================================
+FAIL: test_allowlisted_and_blank (test_m1.Tests.test_allowlisted_and_blank)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 166, in test_allowlisted_and_blank
+    self.run_cmd(s, status="executed")
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 46, in run_cmd
+    self.assertEqual(result, status)
+AssertionError: 'blocked' != 'executed'
+- blocked
++ executed
+
+
+======================================================================
+FAIL: test_blocked_device (test_m1.Tests.test_blocked_device)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 267, in test_blocked_device
+    self.check_blocked(check)
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 248, in check_blocked
+    check(scope, screen)
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 264, in check
+    with self.assertRaises(PermissionError):
+AssertionError: PermissionError not raised
+
+======================================================================
+FAIL: test_blocked_gate (test_m1.Tests.test_blocked_gate)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 259, in test_blocked_gate
+    self.check_blocked(check)
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 248, in check_blocked
+    check(scope, screen)
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 258, in check
+    self.assertEqual(decide(scope, screen, parse(TAP)), Verdict.BLOCK)
+AssertionError: <Verdict.CONFIRM: 1> != <Verdict.BLOCK: 2>
+
+======================================================================
+FAIL: test_blocked_privacy (test_m1.Tests.test_blocked_privacy)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 254, in test_blocked_privacy
+    self.check_blocked(check)
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 248, in check_blocked
+    check(scope, screen)
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 252, in check
+    with self.assertRaises(PermissionError):
+AssertionError: PermissionError not raised
+
+======================================================================
+FAIL: test_card_length_and_checksum (test_m1.Tests.test_card_length_and_checksum)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 184, in test_card_length_and_checksum
+    self.assertEqual(clean(value), value)
+AssertionError: '[redacted]' != '4111111111111112'
+- [redacted]
++ 4111111111111112
+
+
+======================================================================
+FAIL: test_changed_label_same_resource (test_m1.Tests.test_changed_label_same_resource)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 202, in test_changed_label_same_resource
+    self.run_cmd(self.session(frame(node("Find items")), yes=True), status="executed")
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 46, in run_cmd
+    self.assertEqual(result, status)
+AssertionError: 'blocked' != 'executed'
+- blocked
++ executed
+
+
+======================================================================
+FAIL: test_dates_prices (test_m1.Tests.test_dates_prices) (value='2026-12-25')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 194, in test_dates_prices
+    self.assertEqual(clean(value), value)
+AssertionError: '[redacted]' != '2026-12-25'
+- [redacted]
++ 2026-12-25
+
+
+======================================================================
+FAIL: test_dates_prices (test_m1.Tests.test_dates_prices) (value='25.12.2026')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 194, in test_dates_prices
+    self.assertEqual(clean(value), value)
+AssertionError: '[redacted]' != '25.12.2026'
+- [redacted]
++ 25.12.2026
+
+
+======================================================================
+FAIL: test_dates_prices (test_m1.Tests.test_dates_prices) (value='$12345678.90')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 194, in test_dates_prices
+    self.assertEqual(clean(value), value)
+AssertionError: '$[redacted]' != '$12345678.90'
+- $[redacted]
++ $12345678.90
+
+
+======================================================================
+FAIL: test_multiple_targets_real_label_and_audit (test_m1.Tests.test_multiple_targets_real_label_and_audit)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 207, in test_multiple_targets_real_label_and_audit
+    self.run_cmd(self.session(f, yes=True), dict(TAP, node_id=2), "executed")
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 46, in run_cmd
+    self.assertEqual(result, status)
+AssertionError: 'blocked' != 'executed'
+- blocked
++ executed
+
+
+======================================================================
+FAIL: test_partial_nonclickable_cover (test_m1.Tests.test_partial_nonclickable_cover)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 231, in test_partial_nonclickable_cover
+    self.run_cmd(self.session(frame(node("Search") + overlay), yes=True))
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 46, in run_cmd
+    self.assertEqual(result, status)
+AssertionError: 'executed' != 'blocked'
+- executed
++ blocked
+
+
+======================================================================
+FAIL: test_password_assignment (test_m1.Tests.test_password_assignment) (sep=':')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 178, in test_password_assignment
+    self.assertEqual(clean(f"Login Password{sep} sample"), "[redacted]")
+AssertionError: 'Login Password: sample' != '[redacted]'
+- Login Password: sample
++ [redacted]
+
+
+======================================================================
+FAIL: test_password_assignment (test_m1.Tests.test_password_assignment) (sep=' =')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 178, in test_password_assignment
+    self.assertEqual(clean(f"Login Password{sep} sample"), "[redacted]")
+AssertionError: 'Login Password = sample' != '[redacted]'
+- Login Password = sample
++ [redacted]
+
+
+======================================================================
+FAIL: test_phone_limits (test_m1.Tests.test_phone_limits)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 189, in test_phone_limits
+    self.assertEqual(clean("123456789"), "123456789")
+AssertionError: '[redacted]' != '123456789'
+- [redacted]
++ 123456789
+
+
+======================================================================
+FAIL: test_rebind_after_unrelated_changes (test_m1.Tests.test_rebind_after_unrelated_changes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 224, in test_rebind_after_unrelated_changes
+    self.run_cmd(self.session(before, before, frame(extra + node("Search")), yes=True),
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 46, in run_cmd
+    self.assertEqual(result, status)
+AssertionError: 'replan' != 'executed'
+- replan
++ executed
+
+
+======================================================================
+FAIL: test_sensitive_keyword_anywhere (test_m1.Tests.test_sensitive_keyword_anywhere) (term='OTP')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 172, in test_sensitive_keyword_anywhere
+    self.assertEqual(clean(f"1 2 3 is the {term} for this test"), "[redacted]")
+AssertionError: '1 2 3 is the OTP for this test' != '[redacted]'
+- 1 2 3 is the OTP for this test
++ [redacted]
+
+
+======================================================================
+FAIL: test_sensitive_keyword_anywhere (test_m1.Tests.test_sensitive_keyword_anywhere) (term='pin')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 172, in test_sensitive_keyword_anywhere
+    self.assertEqual(clean(f"1 2 3 is the {term} for this test"), "[redacted]")
+AssertionError: '1 2 3 is the pin for this test' != '[redacted]'
+- 1 2 3 is the pin for this test
++ [redacted]
+
+
+======================================================================
+FAIL: test_sensitive_keyword_anywhere (test_m1.Tests.test_sensitive_keyword_anywhere) (term='code')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 172, in test_sensitive_keyword_anywhere
+    self.assertEqual(clean(f"1 2 3 is the {term} for this test"), "[redacted]")
+AssertionError: '1 2 3 is the code for this test' != '[redacted]'
+- 1 2 3 is the code for this test
++ [redacted]
+
+
+======================================================================
+FAIL: test_sensitive_keyword_anywhere (test_m1.Tests.test_sensitive_keyword_anywhere) (term='Passcode')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 172, in test_sensitive_keyword_anywhere
+    self.assertEqual(clean(f"1 2 3 is the {term} for this test"), "[redacted]")
+AssertionError: '1 2 3 is the Passcode for this test' != '[redacted]'
+- 1 2 3 is the Passcode for this test
++ [redacted]
+
+
+======================================================================
+FAIL: test_sensitive_keyword_anywhere (test_m1.Tests.test_sensitive_keyword_anywhere) (term='CVV')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\hack_\OneDrive\Documents\ChatGPT\glidewish\tests\test_m1.py", line 172, in test_sensitive_keyword_anywhere
+    self.assertEqual(clean(f"1 2 3 is the {term} for this test"), "[redacted]")
+AssertionError: '1 2 3 is the CVV for this test' != '[redacted]'
+- 1 2 3 is the CVV for this test
++ [redacted]
+
+
+----------------------------------------------------------------------
+Ran 36 tests in 0.114s
+
+FAILED (failures=21, errors=2)

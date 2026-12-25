@@ -4,8 +4,9 @@ import time
 import unicodedata
 from pathlib import Path
 
-from domain import Act, Cap, Cmd, Direction, Policy, Verdict
-from scope import RULES
+from domain import Act, Cap, Cmd, Direction, Verdict
+from privacy import clean
+from scope import RULES, permitted
 
 BLOCK = Verdict.BLOCK
 FIELDS = {
@@ -38,8 +39,32 @@ def parse(raw):
     return Cmd(**args)
 
 
+def unobstructed(node, screen):
+    x, y, r, b = node.bounds
+    for other in screen.nodes:
+        if other is node:
+            continue
+        left, top, right, bottom = other.bounds
+        if max(x, left) < min(r, right) and max(y, top) < min(b, bottom):
+            return False
+    return True
+
+
+def locate(screen, original):
+    matches = [n for n in screen.nodes if n.resource_id == original.resource_id
+               and (original.resource_id or n.bounds == original.bounds)]
+    if len(matches) != 1:
+        return None
+    node = matches[0]
+    if (node.role != original.role or node.label != original.label
+            or node.bounds != original.bounds or not node.clickable
+            or node.is_password or not unobstructed(node, screen)):
+        return None
+    return node
+
+
 def decide(scope, screen, cmd):
-    if (scope.policy == Policy.BLOCKED or screen.package != scope.package or scope.package not in RULES
+    if (not permitted(scope) or screen.package != scope.package
             or cmd.obs_id != screen.obs_id or cmd.act not in scope.actions):
         return BLOCK
     needed = Cap.NAVIGATE
@@ -55,35 +80,31 @@ def decide(scope, screen, cmd):
         return Verdict.SAFE
     if cmd.act not in (Act.TAP, Act.TYPE):
         return BLOCK
-    targets = [n for n in screen.nodes if n.resource_id == scope.target]
-    if len(targets) != 1:
+    matches = [n for n in screen.nodes if n.id == cmd.node_id]
+    if len(matches) != 1:
         return BLOCK
-    node = targets[0]
-    if (node.id != cmd.node_id or node.role != scope.role or node.is_password
-            or not node.clickable):
-        return BLOCK
-    x, y, r, b = node.bounds
-    if any(other != node and other.clickable
-           and other.bounds[0] <= (x+r)//2 < other.bounds[2]
-           and other.bounds[1] <= (y+b)//2 < other.bounds[3] for other in screen.nodes):
+    node = matches[0]
+    if node.role != scope.role or locate(screen, node) is None:
         return BLOCK
     label = " ".join(unicodedata.normalize("NFKC", node.label).casefold().split())
-    if DENIED.search(label) or (scope.package == "fixture.maps" and label == "start"):
+    resource = re.sub(r"[_./:-]+", " ", node.resource_id.casefold())
+    if DENIED.search(label) or DENIED.search(resource) or (
+            scope.package == "fixture.maps" and (label == "start" or "start" in resource.split())):
         return BLOCK
-    if label and node.label != scope.label:
-        return BLOCK  # outside the locally defined effect
     if cmd.act == Act.TYPE:
-        return Verdict.SAFE if node.role == "EditText" and label else BLOCK
-    if not label:
-        return Verdict.CONFIRM
+        if node.resource_id != scope.target or node.label != scope.label or node.role != "EditText":
+            return BLOCK
+        return Verdict.SAFE
     return Verdict.SAFE if node.resource_id in scope.allow_taps else Verdict.CONFIRM
 
 
-def audit(path, scope, obs_id, outcome):
+def audit(path, scope, obs_id, outcome, node=None):
     event = {"time_ms": time.time_ns() // 1_000_000, "task": scope.task_id,
-             "obs_id": obs_id, "target": scope.target if obs_id else scope.package,
+             "obs_id": obs_id, "target": clean(node.resource_id) if node else scope.package,
              "action": "TAP" if obs_id else "READ", "decision": "CONFIRM",
              "outcome": outcome}
+    if node:
+        event["bounds"] = node.bounds
     try:
         with Path(path).open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(event) + "\n")

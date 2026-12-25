@@ -1,7 +1,6 @@
 from dataclasses import dataclass
 
-from domain import Policy
-from scope import RULES
+from scope import permitted
 from screen import parse_fixture
 
 
@@ -23,7 +22,7 @@ class FakeDevice:
         if not self.frames:
             raise PermissionError("No device")
         frame = self.frames[0]
-        if (scope.policy == Policy.BLOCKED or scope.package not in RULES
+        if (not permitted(scope)
                 or frame.package != scope.package or frame.trusted_window is not True):
             raise PermissionError("Foreground or window denied")
         if len(self.frames) > 1:
