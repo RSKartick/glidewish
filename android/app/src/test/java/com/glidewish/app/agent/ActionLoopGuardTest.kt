@@ -1,0 +1,51 @@
+package com.glidewish.app.agent
+
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class ActionLoopGuardTest {
+    @Test
+    fun sameTapTextIsBlockedWithinWindow() {
+        val guard = ActionLoopGuard(windowMs = 8000L)
+        guard.record("tap_text", mapOf("text" to "Switch camera"), now = 1000L)
+        assertNotNull(guard.blockReason("tap_text", mapOf("text" to "switch camera"), now = 2500L))
+        assertNull(guard.blockReason("tap_text", mapOf("text" to "Cart"), now = 2500L))
+    }
+
+    @Test
+    fun repeatIsAllowedAfterWindowOrClear() {
+        val guard = ActionLoopGuard(windowMs = 8000L)
+        guard.record("tap_text", mapOf("text" to "Cart"), now = 1000L)
+        assertNull(guard.blockReason("tap_text", mapOf("text" to "Cart"), now = 9500L))
+        guard.record("tap_text", mapOf("text" to "Cart"), now = 10_000L)
+        guard.clear()
+        assertNull(guard.blockReason("tap_text", mapOf("text" to "Cart"), now = 10_500L))
+    }
+
+    @Test
+    fun tapTextPointBlocksNearbyRawTap() {
+        val guard = ActionLoopGuard(windowMs = 8000L)
+        guard.record("tap_text", mapOf("text" to "Switch camera"), now = 1000L, point = 880f to 860f)
+        assertNotNull(guard.blockReason("tap", mapOf("x" to 885, "y" to 855), now = 2000L))
+        assertNull(guard.blockReason("tap", mapOf("x" to 420, "y" to 860), now = 2000L))
+    }
+
+    @Test
+    fun scrollingAndNavigationKeysStayRepeatable() {
+        val guard = ActionLoopGuard(windowMs = 8000L)
+        guard.record("scroll", mapOf("direction" to "UP", "times" to 1), now = 1000L)
+        guard.record("swipe", mapOf("x1" to 500, "y1" to 800, "x2" to 500, "y2" to 200), now = 1100L)
+        guard.record("press_key", mapOf("key" to "BACK"), now = 1200L)
+        assertNull(guard.blockReason("scroll", mapOf("direction" to "UP", "times" to 1), now = 1500L))
+        assertNull(guard.blockReason("swipe", mapOf("x1" to 500, "y1" to 800, "x2" to 500, "y2" to 200), now = 1600L))
+        assertNull(guard.blockReason("press_key", mapOf("key" to "BACK"), now = 1700L))
+    }
+
+    @Test
+    fun statefulKeyRepeatIsBlocked() {
+        val guard = ActionLoopGuard(windowMs = 8000L)
+        guard.record("press_key", mapOf("key" to "MEDIA_PLAY_PAUSE"), now = 1000L)
+        assertNotNull(guard.blockReason("press_key", mapOf("key" to "media_play_pause"), now = 2000L))
+    }
+}

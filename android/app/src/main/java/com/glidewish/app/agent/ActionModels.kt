@@ -1,0 +1,256 @@
+package com.glidewish.app.agent
+
+data class ActionResult(
+    val ok: Boolean,
+    val message: String,
+    val settleMs: Long = 600L,
+    /** Normalized (0..1000) screen point that was tapped, when applicable. */
+    val point: Pair<Float, Float>? = null,
+    /** False when the tool confirmed the screen is already in the requested state and did nothing. */
+    val expectScreenChange: Boolean = true,
+)
+
+object ToolSchema {
+    fun declarations(): org.json.JSONArray = org.json.JSONArray()
+        .put(
+            declaration(
+                name = "tap",
+                description = "Tap the screen at normalized coordinates on the latest screenshot. x and y are in the range 0..1000 relative to the whole screen image (0,0 is top-left; 1000,1000 is bottom-right; includes any keyboard). Prefer tap_text for labeled buttons and tabs. Avoid the phone's system navigation strip at the very bottom unless the user asked for the system Back/Home/Recents button. Never tap Glidewish's own floating stop pill in the top-right corner.",
+                properties = org.json.JSONObject()
+                    .put("x", property("NUMBER", "Horizontal position, 0..1000"))
+                    .put("y", property("NUMBER", "Vertical position, 0..1000")),
+                required = listOf("x", "y")
+            )
+        )
+        .put(
+            declaration(
+                name = "long_press",
+                description = "Long-press the screen at normalized coordinates 0..1000. Use for context menus, selecting text, dragging icons, or press-and-hold controls.",
+                properties = org.json.JSONObject()
+                    .put("x", property("NUMBER", "Horizontal position, 0..1000"))
+                    .put("y", property("NUMBER", "Vertical position, 0..1000"))
+                    .put("duration_ms", property("INTEGER", "How long to hold, 300..2000 ms, default 600")),
+                required = listOf("x", "y")
+            )
+        )
+        .put(
+            declaration(
+                name = "double_tap",
+                description = "Double-tap the screen at normalized coordinates 0..1000. Use to like posts, zoom into maps or photos, or activate controls that need a quick double tap.",
+                properties = org.json.JSONObject()
+                    .put("x", property("NUMBER", "Horizontal position, 0..1000"))
+                    .put("y", property("NUMBER", "Vertical position, 0..1000")),
+                required = listOf("x", "y")
+            )
+        )
+        .put(
+            declaration(
+                name = "pinch",
+                description = "Two-finger pinch to zoom. direction IN spreads the fingers apart to zoom in; OUT brings them together to zoom out. x and y are the optional pinch center in normalized 0..1000 coordinates (default 500,500). Use for maps, photos, browser pages and documents.",
+                properties = org.json.JSONObject()
+                    .put(
+                        "direction",
+                        property("STRING", "IN = zoom in, OUT = zoom out").put(
+                            "enum",
+                            org.json.JSONArray().put("IN").put("OUT")
+                        )
+                    )
+                    .put("x", property("NUMBER", "Optional horizontal pinch center, 0..1000, default 500"))
+                    .put("y", property("NUMBER", "Optional vertical pinch center, 0..1000, default 500")),
+                required = listOf("direction")
+            )
+        )
+        .put(
+            declaration(
+                name = "swipe",
+                description = "Swipe or drag from one normalized point to another. Use for precise gestures: sliders (brightness/volume/seek), pulling the notification shade or quick settings down from the top edge, dismissing cards, or dragging selection handles. For drag-and-drop of an icon or card, use a longer duration_ms (700..1500) starting on the item. A downward swipe in the middle of a page only scrolls up - it is not a refresh. For normal scrolling prefer scroll or scroll_to. Never tap Glidewish's own floating stop pill (top-right).",
+                properties = org.json.JSONObject()
+                    .put("x1", property("NUMBER", "Start horizontal position, 0..1000"))
+                    .put("y1", property("NUMBER", "Start vertical position, 0..1000"))
+                    .put("x2", property("NUMBER", "End horizontal position, 0..1000"))
+                    .put("y2", property("NUMBER", "End vertical position, 0..1000"))
+                    .put("duration_ms", property("INTEGER", "Swipe duration, 100..2000 ms, default 300; use 700..1500 for drag-and-drop")),
+                required = listOf("x1", "y1", "x2", "y2")
+            )
+        )
+        .put(
+            declaration(
+                name = "scroll",
+                description = "Scroll the current screen in the middle content area. direction is the direction the FINGER moves, same as swipe: UP = finger swipes up, revealing content below (scrolls the page down); DOWN = finger swipes down, moving back toward the top of the page, and from the very top a long DOWN pull refreshes feeds; LEFT = finger swipes left, going to the next page/item/carousel slide on the right; RIGHT = finger swipes right, going to the previous page/item on the left. Use times (1-10) to repeat the scroll in one call. For the app's top/bottom or left/right edge use scroll_to instead.",
+                properties = org.json.JSONObject()
+                    .put(
+                        "direction",
+                        property("STRING", "Finger swipe direction: UP, DOWN, LEFT or RIGHT").put(
+                            "enum",
+                            org.json.JSONArray().put("UP").put("DOWN").put("LEFT").put("RIGHT")
+                        )
+                    )
+                    .put("times", property("INTEGER", "How many times to scroll, 1..10, default 1")),
+                required = listOf("direction")
+            )
+        )
+        .put(
+            declaration(
+                name = "scroll_to",
+                description = "Repeatedly scroll until reaching the edge of the current content and stop when the screen stops changing (max ~10 steps). edge: TOP = top of a page/feed/list; BOTTOM = bottom of it; START = leftmost home screen page/carousel item; END = rightmost home screen page/carousel item. To refresh a pull-to-refresh feed: call scroll_to TOP, then call scroll DOWN once. For home screen pages, press_key HOME first, then scroll_to START for the first page or scroll_to END for the last page (for a middle page: scroll_to START, then scroll LEFT once per page).",
+                properties = org.json.JSONObject()
+                    .put(
+                        "edge",
+                        property("STRING", "Which edge to reach: TOP, BOTTOM, START or END").put(
+                            "enum",
+                            org.json.JSONArray().put("TOP").put("BOTTOM").put("START").put("END")
+                        )
+                    ),
+                required = listOf("edge")
+            )
+        )
+        .put(
+            declaration(
+                name = "tap_text",
+                description = "Find a visible UI element by its text or content description and tap it. Prefer exact labels. It searches the topmost window first (the app, an open notification shade, quick settings, a dialog or a system window) and then other visible windows. Use this before raw coordinates whenever a button, tab, menu item, notification action, quick-settings tile or toolbar control is readable (including app tabs like 'Home', formatting controls above the keyboard such as 'Font', 'Bold', 'Italic', and labels like 'Close tab', 'Clear all', 'Tabs', 'Flashlight', 'Wi-Fi'). It does not tap the phone's system navigation buttons or Glidewish's stop pill.",
+                properties = org.json.JSONObject()
+                    .put("text", property("STRING", "Visible text or label to tap")),
+                required = listOf("text")
+            )
+        )
+        .put(
+            declaration(
+                name = "set_toggle",
+                description = "Turn a quick-settings toggle ON or OFF reliably (Bluetooth, Wi-Fi/Internet, Flashlight, Airplane mode, Auto-rotate, Mobile data, Hotspot, Do Not Disturb, etc.). It opens quick settings if needed, finds the matching tile, reads its current On/Off state, taps it at most once only when a change is needed, and verifies the new state. Use this instead of navigating to Settings for these toggles, and do not tap unrelated options (such as OTG) on settings pages.",
+                properties = org.json.JSONObject()
+                    .put("name", property("STRING", "Toggle name, e.g. Bluetooth, Wi-Fi, Flashlight, Airplane mode, Auto-rotate, Mobile data, Hotspot, Do Not Disturb"))
+                    .put(
+                        "state",
+                        property("STRING", "Desired state: ON or OFF").put(
+                            "enum",
+                            org.json.JSONArray().put("ON").put("OFF")
+                        )
+                    ),
+                required = listOf("name", "state")
+            )
+        )
+        .put(
+            declaration(
+                name = "type_text",
+                description = "Replace the contents of the currently focused text field with the given text. Tap the field first if nothing is focused. Use for typing messages, notes, searches, URLs and forms.",
+                properties = org.json.JSONObject()
+                    .put("text", property("STRING", "Text to enter")),
+                required = listOf("text")
+            )
+        )
+        .put(
+            declaration(
+                name = "clear_text",
+                description = "Clear (empty) the currently focused text field. Tap the field first if nothing is focused.",
+                properties = org.json.JSONObject(),
+                required = emptyList()
+            )
+        )
+        .put(
+            declaration(
+                name = "press_key",
+                description = "Perform a phone system action or the keyboard Enter key. BACK = previous screen; HOME = go to the launcher home screen; RECENTS = recent apps overview; NOTIFICATIONS = open the notification shade; QUICK_SETTINGS = open quick settings/status bar toggles (Wi-Fi, Bluetooth, flashlight, airplane mode, auto-rotate, Do Not Disturb, hotspot, etc.); DISMISS_SHADE = close the notification shade or quick settings; POWER_MENU = power options; SPLIT_SCREEN = toggle split screen; LOCK_SCREEN = lock the phone; SCREENSHOT = take a screenshot; MEDIA_PLAY_PAUSE = play or pause current media; ENTER = submit/search on the focused text field. Do NOT use HOME to go to an app's home tab/page (tap the app's own 'Home' tab with tap_text instead).",
+                properties = org.json.JSONObject()
+                    .put(
+                        "key",
+                        property("STRING", "Key to press").put(
+                            "enum",
+                            org.json.JSONArray()
+                                .put("BACK")
+                                .put("HOME")
+                                .put("RECENTS")
+                                .put("NOTIFICATIONS")
+                                .put("QUICK_SETTINGS")
+                                .put("DISMISS_SHADE")
+                                .put("POWER_MENU")
+                                .put("SPLIT_SCREEN")
+                                .put("LOCK_SCREEN")
+                                .put("SCREENSHOT")
+                                .put("MEDIA_PLAY_PAUSE")
+                                .put("ENTER")
+                        )
+                    ),
+                required = listOf("key")
+            )
+        )
+        .put(
+            declaration(
+                name = "volume",
+                description = "Adjust media volume or mute/unmute media playback. UP/DOWN change the media volume in steps (1..10); MUTE/UNMUTE toggle media mute. The system volume panel appears briefly.",
+                properties = org.json.JSONObject()
+                    .put(
+                        "direction",
+                        property("STRING", "Volume change: UP, DOWN, MUTE or UNMUTE").put(
+                            "enum",
+                            org.json.JSONArray().put("UP").put("DOWN").put("MUTE").put("UNMUTE")
+                        )
+                    )
+                    .put("steps", property("INTEGER", "How many volume steps for UP/DOWN, 1..10, default 2")),
+                required = listOf("direction")
+            )
+        )
+        .put(
+            declaration(
+                name = "open_app",
+                description = "Launch an installed app by its display name or package name.",
+                properties = org.json.JSONObject()
+                    .put("app", property("STRING", "App name such as WhatsApp, Chrome, Settings, Calendar, or a package name")),
+                required = listOf("app")
+            )
+        )
+        .put(
+            declaration(
+                name = "open_url",
+                description = "Open an http or https URL in the default browser. Good for Google searches, maps or opening a website directly.",
+                properties = org.json.JSONObject()
+                    .put("url", property("STRING", "The http(s) URL to open")),
+                required = listOf("url")
+            )
+        )
+        .put(
+            declaration(
+                name = "close_recent_task",
+                description = "Close ONE app's task from Recents (the background app switcher): opens Recents if needed, finds the task card with that app's label (scrolling the recents carousel to look for it), and swipes ONLY that card away. Use for 'close Chrome from background', 'close your tab/task from background', etc. Pass app = \"Glidewish\" or \"yourself\" when the user means Glidewish's own task/tab (the assistant itself). It never closes a different app's card and refuses if the target is not found.",
+                properties = org.json.JSONObject()
+                    .put("app", property("STRING", "App whose Recents task should be closed, e.g. Chrome, Settings, Notes, Glidewish, or yourself")),
+                required = listOf("app")
+            )
+        )
+        .put(
+            declaration(
+                name = "get_ui_tree",
+                description = "Read a compact list of the visible UI: labels, editable fields, clickable elements and [scrollable] containers with normalized (0..1000) tap coordinates. Lists each visible window separately (topmost app/active window first, plus any open notification shade, quick settings or system window, and app windows behind Glidewish's floating stop pill), and notes whether the keyboard is open. Use this when text/icons are hard to read from the screenshot, to find exact labels for tap_text, to read notifications or quick-settings tiles, or to locate formatting/font controls, close buttons, tabs, refresh buttons and toggles.",
+                properties = org.json.JSONObject(),
+                required = emptyList()
+            )
+        )
+        .put(
+            declaration(
+                name = "wait",
+                description = "Wait briefly for the screen to load, a page to refresh, or an animation to finish before taking the next step.",
+                properties = org.json.JSONObject()
+                    .put("seconds", property("NUMBER", "Seconds to wait, 0.2..10, default 1")),
+                required = listOf("seconds")
+            )
+        )
+
+    private fun property(type: String, description: String): org.json.JSONObject =
+        org.json.JSONObject().put("type", type).put("description", description)
+
+    private fun declaration(
+        name: String,
+        description: String,
+        properties: org.json.JSONObject,
+        required: List<String>,
+    ): org.json.JSONObject {
+        val parameters = org.json.JSONObject()
+            .put("type", "OBJECT")
+            .put("properties", properties)
+        if (required.isNotEmpty()) parameters.put("required", org.json.JSONArray(required))
+        return org.json.JSONObject()
+            .put("name", name)
+            .put("description", description)
+            .put("behavior", "BLOCKING")
+            .put("parameters", parameters)
+    }
+}

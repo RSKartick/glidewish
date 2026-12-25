@@ -1,0 +1,43 @@
+package com.glidewish.app.settings
+
+import android.content.Context
+
+object AppSettings {
+    private const val PREFS = "glidewish_settings"
+    private const val KEY_ALLOW_PRIVATE_SCREENS = "allow_private_screens"
+    private const val KEY_CONFIRM_RISKY_ACTIONS = "confirm_risky_actions"
+    private const val KEY_SHOW_CAPTIONS = "show_captions"
+    private const val KEY_SPEAK_REPLIES = "speak_replies"
+
+    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** Show small live captions of the assistant's short replies over other apps (needs overlay permission). */
+    fun showCaptions(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SHOW_CAPTIONS, true)
+
+    fun setShowCaptions(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHOW_CAPTIONS, value).apply()
+    }
+
+    /** Speak replies out loud. When off, audio replies are discarded (silent mode). */
+    fun speakReplies(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SPEAK_REPLIES, true)
+
+    fun setSpeakReplies(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SPEAK_REPLIES, value).apply()
+    }
+
+    fun allowPrivateScreens(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ALLOW_PRIVATE_SCREENS, false)
+
+    fun setAllowPrivateScreens(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean(KEY_ALLOW_PRIVATE_SCREENS, value).apply()
+    }
+
+    fun confirmRiskyActions(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_CONFIRM_RISKY_ACTIONS, true)
+
+    fun setConfirmRiskyActions(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean(KEY_CONFIRM_RISKY_ACTIONS, value).apply()
+    }
+}

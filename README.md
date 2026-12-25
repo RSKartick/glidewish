@@ -1,4 +1,14 @@
-# Glidewish · Phase 0
+# Glidewish
+
+## Standalone Android app (current direction)
+
+The new Skydive-style Android app lives in [`android/`](android/README.md). It is a standalone on-phone voice assistant built with Kotlin + Jetpack Compose: Gemini 4 Live audio in/out, screen frames via MediaProjection, and actions through Android AccessibilityService. It does **not** need a PC, ADB, Shizuku or root to run. See [android/README.md](android/README.md) for build and phone setup.
+
+The Python/ADB material below is the earlier Phase 0 experiment and is kept for history.
+
+---
+
+# Glidewish · Phase 0 (legacy Python ADB)
 
 Double-click **Glidewish.cmd** in this folder. The app runs in a foreground terminal on Windows. Use Ctrl+C to stop. No background controller runs on the phone.
 
