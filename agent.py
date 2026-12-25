@@ -41,7 +41,7 @@ class Session:
             if not accepted:
                 return "blocked"
             self._approved = True
-        screen = self.device._observe(scope)
+        screen = self.device._observe(scope, approved=self._approved)
         body = request_body(scope, screen, history, error, limit, approved=self._approved)
         cmd = parse(propose(body))
         if cmd.obs_id != screen.obs_id:
@@ -56,8 +56,8 @@ class Session:
 
         def refresh():
             # The device rejects dialogs and untrusted windows before returning.
-            fresh = self.device._observe(scope)
-            if fresh.package != screen.package:
+            fresh = self.device._observe(scope, approved=self._approved)
+            if fresh.package != screen.package or fresh.window != screen.window:
                 return None
             current = replace(cmd, obs_id=fresh.obs_id)
             if target:
@@ -87,5 +87,5 @@ class Session:
                 outcome = "approved"
             finally:
                 audit(self.log, scope, screen.obs_id, outcome, target)
-        self.device._perform(current)
+        self.device._perform(current, confirmed=verdict == Verdict.CONFIRM)
         return "executed"

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from domain import Act, Cap, Cmd, Direction, Verdict
 from privacy import clean
-from scope import RULES, permitted
+from scope import NATIVE, RULES, permitted
 
 BLOCK = Verdict.BLOCK
 FIELDS = {
@@ -39,26 +39,25 @@ def parse(raw):
     return Cmd(**args)
 
 
-def unobstructed(node, screen):
-    x, y, r, b = node.bounds
+def covered(node, screen):
+    x, y = node.point
+    ancestors = set(screen.ancestors(node))
     for other in screen.nodes:
-        if other is node:
+        if other.id == node.id or other.id in ancestors:
             continue
         left, top, right, bottom = other.bounds
-        if max(x, left) < min(r, right) and max(y, top) < min(b, bottom):
-            return False
-    return True
+        if left <= x < right and top <= y < bottom:
+            if other.clickable or node.id not in screen.ancestors(other):
+                return True
+    return False
 
 
 def locate(screen, original):
-    matches = [n for n in screen.nodes if n.resource_id == original.resource_id
-               and (original.resource_id or n.bounds == original.bounds)]
+    matches = [n for n in screen.nodes if n.identity == original.identity]
     if len(matches) != 1:
         return None
     node = matches[0]
-    if (node.role != original.role or node.label != original.label
-            or node.bounds != original.bounds or not node.clickable
-            or node.is_password or not unobstructed(node, screen)):
+    if not node.clickable or node.is_password or covered(node, screen):
         return None
     return node
 
@@ -84,15 +83,17 @@ def decide(scope, screen, cmd):
     if len(matches) != 1:
         return BLOCK
     node = matches[0]
-    if node.role != scope.role or locate(screen, node) is None:
+    if locate(screen, node) is None:
         return BLOCK
     label = " ".join(unicodedata.normalize("NFKC", node.label).casefold().split())
     resource = re.sub(r"[_./:-]+", " ", node.resource_id.casefold())
     if DENIED.search(label) or DENIED.search(resource) or (
-            scope.package == "fixture.maps" and (label == "start" or "start" in resource.split())):
+            NATIVE.get(scope.package, scope.package) == "fixture.maps"
+            and ("start" in label.split() or "start" in resource.split())):
         return BLOCK
     if cmd.act == Act.TYPE:
-        if node.resource_id != scope.target or node.label != scope.label or node.role != "EditText":
+        if (node.resource_id != scope.target or node.label != scope.label
+                or node.role not in ("EditText", "android.widget.EditText")):
             return BLOCK
         return Verdict.SAFE
     return Verdict.SAFE if node.resource_id in scope.allow_taps else Verdict.CONFIRM

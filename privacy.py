@@ -5,7 +5,10 @@ import unicodedata
 from domain import Policy
 from scope import permitted
 
-SECRET = re.compile(r"(?<![a-z])(?:otp|pin|code|passcode|cvv)(?![a-z])", re.I)
+SECRET = re.compile(
+    r"(?<![a-z])(?:otp|pin|codes?|passcode|cvv|one[- ]time password|verification|verify)(?![a-z])",
+    re.I,
+)
 VALUES = re.compile(
     r"(?P<keep>[$€£₹¥]\s*\d[\d,]*(?:\.\d{1,2})?(?!\d)"
     r"|(?<!\d)(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./]\d{4})(?!\d))"
@@ -35,7 +38,7 @@ def clean(value):
         raise ValueError("Only plain text is supported")
     value = unicodedata.normalize("NFKC", value)
     value = "".join(c for c in value if unicodedata.category(c) != "Cf")
-    if re.search(r"password\s*[:=]", value, re.I) or (
+    if re.search(r"password(?:\s*[:=]|\s+is\b)", value, re.I) or (
             SECRET.search(value) and len(re.findall(r"\d", value)) >= 3):
         return "[redacted]"
     value = re.sub(r"\S+@\S+", "[redacted]", value)

@@ -37,6 +37,17 @@ class Node:
     clickable: bool
     is_password: bool
     resource_id: str = ""
+    parent_id: int | None = None
+    focused: bool = False
+
+    @property
+    def identity(self):
+        return self.resource_id, self.role, self.label, self.bounds
+
+    @property
+    def point(self):
+        x, y, right, bottom = self.bounds
+        return (x + right) // 2, (y + bottom) // 2
 
 
 @dataclass(frozen=True)
@@ -44,6 +55,12 @@ class Screen:
     obs_id: int
     package: str
     nodes: tuple[Node, ...]
+    window: str = ""
+
+    def ancestors(self, node):
+        while node.parent_id is not None:
+            node = self.nodes[node.parent_id - 1]
+            yield node.id
 
 
 @dataclass(frozen=True)

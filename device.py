@@ -1,7 +1,14 @@
+import os
+import re
+import shlex
+import subprocess
 from dataclasses import dataclass
+from urllib.parse import quote
 
-from scope import permitted
-from screen import parse_fixture
+from domain import Act, Direction, Policy, Verdict
+from gate import decide, parse
+from scope import NATIVE, permitted
+from screen import parse_fixture, parse_screen
 
 
 @dataclass(frozen=True)
@@ -18,11 +25,11 @@ class FakeDevice:
         self.reads = 0
         self._serial = 0
 
-    def _observe(self, scope):
+    def _observe(self, scope, *, approved=False):
         if not self.frames:
             raise PermissionError("No device")
         frame = self.frames[0]
-        if (not permitted(scope)
+        if (not permitted(scope) or (scope.policy == Policy.ASK and approved is not True)
                 or frame.package != scope.package or frame.trusted_window is not True):
             raise PermissionError("Foreground or window denied")
         if len(self.frames) > 1:
@@ -31,5 +38,162 @@ class FakeDevice:
         self._serial += 1
         return parse_fixture(frame.xml, scope.package, self._serial)
 
-    def _perform(self, cmd):
+    def _perform(self, cmd, *, confirmed=False):
         self.actions.append(cmd)
+
+
+SEARCH_URLS = {
+    "fixture.amazon": "https://www.amazon.com/s?k=",
+    "fixture.youtube": "https://www.youtube.com/results?search_query=",
+    "fixture.maps": "https://www.google.com/maps/dir/?api=1&destination=",
+}
+
+
+def input_text(value):
+    # Android input text expands %s to a space. Reject ambiguous escapes.
+    if not re.fullmatch(r"[ -~]{1,256}", value) or "%" in value or value.startswith("-"):
+        raise ValueError("Unsupported input text")
+    return shlex.join(["input", "text", value.replace(" ", "%s")])
+
+
+def operation(scope, screen, cmd):
+    if cmd.act == Act.TAP:
+        return shlex.join(["input", "tap", *map(str, screen.nodes[cmd.node_id-1].point)])
+    if cmd.act == Act.TYPE:
+        focused = [n.id for n in screen.nodes if n.focused]
+        if focused != [cmd.node_id]:
+            raise PermissionError("Draft field is not uniquely focused")
+        return input_text(cmd.text)
+    if cmd.act == Act.SEARCH:
+        template = SEARCH_URLS[NATIVE.get(scope.package, scope.package)]
+        url = template + quote(cmd.text, safe="")
+        return shlex.join(["am", "start", "-a", "android.intent.action.VIEW",
+                           "-d", url, "-p", scope.package])
+    if cmd.act == Act.SCROLL:
+        root = screen.nodes[0]
+        x = root.point[0]
+        _, top, _, bottom = root.bounds
+        delta = (bottom - top) // 4
+        if not delta:
+            raise PermissionError("No scroll area")
+        start, end = top + delta, bottom - delta
+        if cmd.dir == Direction.DOWN:
+            start, end = end, start
+        return f"input swipe {x} {start} {x} {end} 300"
+    raise PermissionError("Unsupported operation")
+
+
+def select_device(listing, serial, authorized):
+    lines = listing.strip().splitlines()
+    if not lines or lines[0].strip() != "List of devices attached":
+        raise PermissionError("Unrecognized device list")
+    rows = [line.split() for line in lines[1:] if line.strip()]
+    if not rows or any(len(row) != 2 for row in rows):
+        raise PermissionError("Missing or ambiguous device")
+    if serial is None:
+        if len(rows) != 1:
+            raise PermissionError("Specify a device serial")
+        serial = rows[0][0]
+    if (not isinstance(authorized, (set, frozenset, list, tuple)) or serial not in authorized
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", serial)
+            or [state for name, state in rows if name == serial] != ["device"]):
+        raise PermissionError("Device is not an authorized online test device")
+    return serial
+
+
+def window_id(report, package):
+    """Accept one focused base application and no other visible surfaces."""
+    component = re.escape(package) + r"/[\w.$]+"
+    focus = re.findall(r"mCurrentFocus=Window\{([a-fA-F0-9]+ u0 " + component + r")\}", report)
+    app = re.findall(r"mFocusedApp=ActivityRecord\{\S+ u0 (" + component + r")\s", report)
+    if (report.count("mCurrentFocus=") != 1 or report.count("mFocusedApp=") != 1
+            or len(focus) != 1 or len(app) != 1 or focus[0].split()[-1] != app[0]):
+        raise PermissionError("Uncertain foreground application")
+    blocks = re.split(r"(?m)^\s*Window #\d+ Window\{", report)[1:]
+    found = False
+    for block in blocks:
+        name, _, body = block.partition("}:")
+        if name != focus[0]:
+            if ("mHasSurface=false" in body and "isOnScreen=true" not in body
+                    and "isVisible=true" not in body):
+                continue
+            # System bars are not application windows.
+            if re.search(r"\bty=(STATUS_BAR|NAVIGATION_BAR)\b", body):
+                continue
+            raise PermissionError("Unverified extra window")
+        if (found or not re.search(r"\bty=BASE_APPLICATION\b", body)
+                or "mHasSurface=true" not in body or "isOnScreen=true" not in body
+                or "isVisible=true" not in body or re.search(r"\b(?:FLAG_)?SECURE\b", body)):
+            raise PermissionError("Protected or ambiguous foreground window")
+        found = True
+    if not found:
+        raise PermissionError("Missing foreground window")
+    return focus[0]
+
+
+class AdbDevice:
+    def __init__(self, *, authorized, serial=None):
+        self.serial = select_device(self._run(["adb", "devices"]), serial, authorized)
+        self._serial = 0
+        self._last = None
+
+    @staticmethod
+    def _run(argv):
+        env = {k: v for k, v in os.environ.items() if k.upper() != "GEMINI_API_KEY"}
+        result = subprocess.run(argv, shell=False, capture_output=True, timeout=10,
+                                encoding="utf-8", env=env, stdin=subprocess.DEVNULL)
+        if result.returncode:
+            raise RuntimeError("ADB command failed")
+        return result.stdout
+
+    def _window(self, scope):
+        if not permitted(scope):
+            raise PermissionError("Package denied")
+        return window_id(self._run(["adb", "-s", self.serial, "shell", "dumpsys window"]),
+                         scope.package)
+
+    def _observe(self, scope, *, approved=False):
+        self._last = None
+        if scope.policy == Policy.ASK and approved is not True:
+            raise PermissionError("Read approval required")
+        window = self._window(scope)
+        for attempt in range(3):
+            if attempt and self._window(scope) != window:
+                raise PermissionError("Foreground changed")
+            try:
+                output = self._run(["adb", "-s", self.serial, "shell", "-tt",
+                                    "uiautomator dump /dev/tty"])
+            except (subprocess.TimeoutExpired, RuntimeError):
+                continue
+            if self._window(scope) != window:
+                raise PermissionError("Foreground changed during observation")
+            if not output.strip() or output.strip().startswith("ERROR: could not get idle state"):
+                continue
+            xml = re.sub(r"UI (?:hierchary|hierarchy) dumped to: /dev/tty\s*$", "", output.strip())
+            self._serial += 1
+            screen = parse_screen(xml, scope.package, self._serial, android=True, window=window)
+            self._last = scope, screen
+            return screen
+        raise RuntimeError("UI dump failed after three attempts")
+
+    def _perform(self, cmd, *, confirmed=False):
+        if self._last is None:
+            raise PermissionError("No current observation")
+        scope, screen = self._last
+        self._last = None
+        # Validate the complete command again before constructing any shell input.
+        raw = {k: v for k, v in vars(cmd).items() if v is not None}
+        raw["act"] = cmd.act.name
+        if cmd.dir is not None:
+            if type(cmd.dir) is not Direction:
+                raise ValueError("Invalid direction")
+            raw["dir"] = cmd.dir.value
+        if parse(raw) != cmd:
+            raise ValueError("Invalid command")
+        verdict = decide(scope, screen, cmd)
+        if verdict == Verdict.BLOCK or (verdict == Verdict.CONFIRM and confirmed is not True):
+            raise PermissionError("Action denied")
+        command = operation(scope, screen, cmd)
+        if self._window(scope) != screen.window:
+            raise PermissionError("Foreground changed before action")
+        self._run(["adb", "-s", self.serial, "shell", command])

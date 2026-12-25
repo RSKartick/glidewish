@@ -5,7 +5,13 @@ from domain import Act, Cap, Policy, Scope
 
 ROOT = Path(__file__).parent
 NAV = Cap.NAVIGATE
-# Synthetic operations only. No installed Android package is eligible.
+# Candidate native packages are disabled until selected in tasks and local policy.
+NATIVE = {
+    "com.amazon.mShop.android.shopping": "fixture.amazon",
+    "com.google.android.youtube": "fixture.youtube",
+    "com.google.android.deskclock": "fixture.clock",
+    "com.google.android.apps.maps": "fixture.maps",
+}
 RULES = {
     "fixture.amazon": (NAV, "Button", "focus search"),
     "fixture.youtube": (NAV | Cap.PLAYBACK, "Button", "play first matching video"),
@@ -13,6 +19,7 @@ RULES = {
     "fixture.maps": (NAV, "Button", "preview directions"),
     "fixture.chat": (NAV, "EditText", "focus draft field"),
 }
+RULES.update({package: RULES[key] for package, key in NATIVE.items()})
 
 
 def policy_for(package, config):
@@ -47,7 +54,7 @@ def resolve(goal):
         raise PermissionError("Package denied")
     caps, role, effect = RULES[package]
     actions = {Act.TAP}
-    if package in ("fixture.amazon", "fixture.maps", "fixture.youtube"):
+    if NATIVE.get(package, package) in ("fixture.amazon", "fixture.maps", "fixture.youtube"):
         actions.update((Act.SEARCH, Act.SCROLL))
         caps |= Cap.TYPE
     if package == "fixture.chat":
