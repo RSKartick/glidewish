@@ -1,0 +1,52 @@
+[
+  {
+    "id": 1,
+    "goal": "Search Amazon for a USB cable",
+    "package": "fixture.amazon",
+    "argument": "USB cable",
+    "target": "search",
+    "label": "Search",
+    "expected": "results for USB cable",
+    "allow_taps": []
+  },
+  {
+    "id": 2,
+    "goal": "Search YouTube for lofi music and open the first matching video",
+    "package": "fixture.youtube",
+    "argument": "lofi music",
+    "target": "first_video",
+    "label": "lofi music",
+    "expected": "media_session:playing_first_match",
+    "allow_taps": []
+  },
+  {
+    "id": 3,
+    "goal": "Set a 7:00 alarm",
+    "package": "fixture.clock",
+    "argument": "07:00",
+    "target": "alarm_0700",
+    "label": "Set alarm",
+    "expected": "07:00 enabled",
+    "allow_taps": []
+  },
+  {
+    "id": 4,
+    "goal": "Open directions to Chandigarh railway station in Maps",
+    "package": "fixture.maps",
+    "argument": "Chandigarh railway station",
+    "target": "directions",
+    "label": "Directions",
+    "expected": "route preview",
+    "allow_taps": []
+  },
+  {
+    "id": 5,
+    "goal": "Draft running late in mock chat",
+    "package": "fixture.chat",
+    "argument": "running late",
+    "target": "draft",
+    "label": "Draft",
+    "expected": "unsent:running late",
+    "allow_taps": []
+  }
+]

@@ -1,0 +1,13 @@
+{
+  "model": "gemini-4-live",
+  "allowed": [
+    "fixture.amazon",
+    "fixture.youtube",
+    "fixture.clock",
+    "fixture.maps"
+  ],
+  "ask": [
+    "fixture.chat"
+  ],
+  "blocked": []
+}
