@@ -6,10 +6,11 @@ from pathlib import Path
 
 from domain import Act, Cap, Cmd, Direction, Verdict
 from privacy import clean
-from scope import NATIVE, RULES, permitted
+from scope import NATIVE, NEW_NOTE, NOTE_TEST, RULES, permitted
 
 BLOCK = Verdict.BLOCK
 FIELDS = {
+    Act.OPEN_APP: {"app"},
     Act.TAP: {"node_id"}, Act.TYPE: {"node_id", "text"},
     Act.SEARCH: {"text"}, Act.SCROLL: {"dir"},
     Act.ASK: set(), Act.DONE: set(),
@@ -31,6 +32,8 @@ def parse(raw):
             raise ValueError
     if "text" in raw and (type(raw["text"]) is not str or not raw["text"].isprintable()):
         raise ValueError
+    if "app" in raw and raw["app"] != "Notes":
+        raise ValueError
     args = dict(raw, act=act)
     if "dir" in raw:
         if type(raw["dir"]) is not int:
@@ -39,7 +42,7 @@ def parse(raw):
     return Cmd(**args)
 
 
-def covered(node, screen):
+def covered(node, screen, *, note_typing=False):
     x, y = node.point
     ancestors = set(screen.ancestors(node))
     for other in screen.nodes:
@@ -47,19 +50,38 @@ def covered(node, screen):
             continue
         left, top, right, bottom = other.bounds
         if left <= x < right and top <= y < bottom:
+            # Vivo draws these two decorative views before its editor. Only
+            # keyboard input to the focused empty body has no tap point.
+            if (note_typing and node.focused and other.id < node.id and not other.clickable
+                    and not other.label and (other.role, other.resource_id) in {
+                        ("android.widget.LinearLayout", "com.vivo.notes:id/whole_background_layout"),
+                        ("android.widget.ImageView", "com.vivo.notes:id/middle_background")}):
+                continue
             if other.clickable or node.id not in screen.ancestors(other):
                 return True
     return False
 
 
-def locate(screen, original):
+def locate(screen, original, *, note_typing=False):
     matches = [n for n in screen.nodes if n.identity == original.identity]
     if len(matches) != 1:
         return None
     node = matches[0]
-    if not node.usable_bounds or not node.clickable or node.is_password or covered(node, screen):
+    if (not node.usable_bounds or not node.clickable or node.is_password
+            or covered(node, screen, note_typing=note_typing)):
         return None
     return node
+
+
+def allow_new_note(cmd, observation):
+    return (permitted(NEW_NOTE) and cmd.act == Act.OPEN_APP and cmd.app == "Notes"
+            and cmd.obs_id == observation)
+
+
+def valid_sentence(text):
+    return (type(text) is str and 12 <= len(text) <= 110
+            and re.fullmatch(r"[A-Za-z]+(?:,? [A-Za-z]+){2,24}[.!?]?", text) is not None
+            and not DENIED.search(text.casefold()) and clean(text) == text)
 
 
 def decide(scope, screen, cmd):
@@ -68,7 +90,10 @@ def decide(scope, screen, cmd):
         return BLOCK
     needed = Cap.NAVIGATE
     if cmd.act in (Act.TYPE, Act.SEARCH):
-        if cmd.text != scope.argument:
+        if scope == NEW_NOTE:
+            if not valid_sentence(cmd.text):
+                return BLOCK
+        elif cmd.text != scope.argument:
             return BLOCK
         needed |= Cap.TYPE
     if cmd.act == Act.TAP:
@@ -83,7 +108,9 @@ def decide(scope, screen, cmd):
     if len(matches) != 1:
         return BLOCK
     node = matches[0]
-    if locate(screen, node) is None:
+    if scope.package == NOTE_TEST.package and not node.focused:
+        return BLOCK
+    if locate(screen, node, note_typing=scope.package == NOTE_TEST.package and cmd.act == Act.TYPE) is None:
         return BLOCK
     label = " ".join(unicodedata.normalize("NFKC", node.label).casefold().split())
     resource = re.sub(r"[_./:-]+", " ", node.resource_id.casefold())

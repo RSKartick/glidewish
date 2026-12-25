@@ -22,7 +22,7 @@ PANEL = """  Window #1 Window{def u0 PrivateTitle}:
 
 class Changes(unittest.TestCase):
     def test_model(self):
-        self.assertEqual(read_json("config.json")["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(read_json("config.json")["model"], "gemini-4-live")
 
     def test_panel_systemui_only(self):
         self.assertEqual(window_id(WINDOW+PANEL, PACKAGE), window_id(WINDOW, PACKAGE))

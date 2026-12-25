@@ -2,12 +2,13 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass
 from urllib.parse import quote
 
 from domain import Act, Direction, Policy, Verdict
 from gate import decide, parse
-from scope import NATIVE, permitted
+from scope import NATIVE, NUMBER_TESTS, permitted
 from screen import parse_fixture, parse_screen
 
 
@@ -43,6 +44,7 @@ class FakeDevice:
 
 
 SEARCH_URLS = {
+    "in.amazon.mShop.android.shopping": "https://www.amazon.in/s?k=",
     "fixture.amazon": "https://www.amazon.com/s?k=",
     "fixture.youtube": "https://www.youtube.com/results?search_query=",
     "fixture.maps": "https://www.google.com/maps/dir/?api=1&destination=",
@@ -63,9 +65,10 @@ def operation(scope, screen, cmd):
         focused = [n.id for n in screen.nodes if n.focused]
         if focused != [cmd.node_id]:
             raise PermissionError("Draft field is not uniquely focused")
-        return input_text(cmd.text)
+        separator = " " if scope in NUMBER_TESTS and scope.label else ""
+        return input_text(separator + cmd.text)
     if cmd.act == Act.SEARCH:
-        template = SEARCH_URLS[NATIVE.get(scope.package, scope.package)]
+        template = SEARCH_URLS.get(scope.package) or SEARCH_URLS[NATIVE[scope.package]]
         url = template + quote(cmd.text, safe="")
         return shlex.join(["am", "start", "-a", "android.intent.action.VIEW",
                            "-d", url, "-p", scope.package])
@@ -128,17 +131,30 @@ def window_metadata(report):
         yield kind, owner
 
 
-def window_id(report, package):
+def window_id(report, package, *, notes_keyboard=False, launcher=False, trusted_keyboard=None):
     """Accept one focused base application and recognized system surfaces."""
     component = re.escape(package) + r"/[\w.$]+"
-    focus = re.findall(r"mCurrentFocus=Window\{([a-fA-F0-9]+ u0 " + component + r")\}", report)
+    focus = re.findall(r"mCurrentFocus=Window\{([a-fA-F0-9]+ u0 " + component + r"(?: type=1)?)\}", report)
     app = re.findall(r"mFocusedApp=ActivityRecord\{\S+ u0 (" + component + r")\s", report)
     if (report.count("mCurrentFocus=") != 1 or report.count("mFocusedApp=") != 1
-            or len(focus) != 1 or len(app) != 1 or focus[0].split()[-1] != app[0]):
+            or len(focus) != 1 or len(app) != 1
+            or focus[0].split()[2].replace("/.", "/" + package + ".")
+            != app[0].replace("/.", "/" + package + ".")):
         raise PermissionError("Uncertain foreground application")
     found = False
     for name, body, kind, owner in _window_blocks(report):
         if name != focus[0]:
+            if (launcher and kind == "DRAWN_APPLICATION" and owner == package
+                    and re.search(r"\balpha=0\.0\b", body) and "NOT_TOUCHABLE" in body):
+                continue
+            if (launcher and kind == "WALLPAPER" and owner == "com.android.systemui"
+                    and "NOT_TOUCHABLE" in body and "NOT_FOCUSABLE" in body):
+                continue
+            keyboard = trusted_keyboard or (
+                "com.google.android.inputmethod.latin" if notes_keyboard and package == "com.vivo.notes" else None)
+            if (keyboard and kind == "INPUT_METHOD" and owner == keyboard
+                    and "isVisible=true" in body and "isOnScreen=true" in body):
+                continue
             if ("mHasSurface=false" in body and "isOnScreen=true" not in body
                     and "isVisible=true" not in body):
                 continue
@@ -146,6 +162,10 @@ def window_id(report, package):
             if kind in ("STATUS_BAR", "NAVIGATION_BAR"):
                 continue
             if kind == "NAVIGATION_BAR_PANEL" and owner == "com.android.systemui":
+                continue
+            if (kind == "WALLPAPER" and owner == "com.android.systemui"
+                    and "isOnScreen=false" in body and "isVisible=false" in body
+                    and "isOnScreen=true" not in body and "isVisible=true" not in body):
                 continue
             raise PermissionError("Unverified extra window")
         if (found or kind != "BASE_APPLICATION" or (owner and owner != package)
@@ -159,15 +179,30 @@ def window_id(report, package):
 
 
 class AdbDevice:
+    deadline = None
+
     def __init__(self, *, authorized, serial=None):
         self.serial = select_device(self._run(["adb", "devices"]), serial, authorized)
         self._serial = 0
         self._last = None
 
+    @classmethod
+    def listing(cls):
+        return cls._invoke(["adb", "devices"], 10)
+
+    def _run(self, argv):
+        timeout = 10
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic_ns() // 1_000_000
+            if remaining <= 0:
+                raise TimeoutError
+            timeout = min(timeout, remaining / 1000)
+        return self._invoke(argv, timeout)
+
     @staticmethod
-    def _run(argv):
+    def _invoke(argv, timeout):
         env = {k: v for k, v in os.environ.items() if k.upper() != "GEMINI_API_KEY"}
-        result = subprocess.run(argv, shell=False, capture_output=True, timeout=10,
+        result = subprocess.run(argv, shell=False, capture_output=True, timeout=timeout,
                                 encoding="utf-8", env=env, stdin=subprocess.DEVNULL)
         if result.returncode:
             raise RuntimeError("ADB command failed")
@@ -175,6 +210,20 @@ class AdbDevice:
 
     def _window_report(self):
         return self._run(["adb", "-s", self.serial, "shell", "dumpsys window"])
+
+    def current_window_report(self):
+        return "\n".join(self._run(["adb", "-s", self.serial, "shell", command])
+                         for command in ("dumpsys window displays", "dumpsys window windows"))
+
+    def media_session(self, scope):
+        if (scope.task_id != 2 or scope.package != "com.google.android.youtube"
+                or not self.serial.startswith("emulator-") or not permitted(scope)):
+            raise PermissionError("Media verification is restricted to the test emulator")
+        before = self._window(scope)
+        report = self._run(["adb", "-s", self.serial, "shell", "dumpsys media_session"])
+        if self._window(scope) != before:
+            raise PermissionError("Player window changed")
+        return report
 
     def _window(self, scope):
         if not permitted(scope):
