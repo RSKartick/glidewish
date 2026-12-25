@@ -71,7 +71,7 @@ class TreeTests(unittest.TestCase):
         valid = xml(element())
         for bad in (valid.replace(PACKAGE, "foreign", 1), valid.replace("password", "unknown"),
                     valid.replace("android.view.View", "android.app.Dialog"),
-                    valid.replace("[0,0]", "[-1,0]"), "<!DOCTYPE test>" + valid, valid[:-3]):
+                    valid.replace("[0,0]", "[bad,0]"), "<!DOCTYPE test>" + valid, valid[:-3]):
             with self.assertRaises(PermissionError):
                 parse_fixture(bad, PACKAGE, 1)
 

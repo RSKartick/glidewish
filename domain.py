@@ -45,7 +45,14 @@ class Node:
         return self.resource_id, self.role, self.label, self.bounds
 
     @property
+    def usable_bounds(self):
+        left, top, right, bottom = self.bounds
+        return 0 <= left < right and 0 <= top < bottom
+
+    @property
     def point(self):
+        if not self.usable_bounds:
+            raise ValueError("No usable point")
         x, y, right, bottom = self.bounds
         return (x + right) // 2, (y + bottom) // 2
 

@@ -1,5 +1,5 @@
 {
-  "model": "gemini-4-live",
+  "model": "gemini-3.5-flash-lite",
   "allowed": [
     "fixture.amazon",
     "fixture.youtube",

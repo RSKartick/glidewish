@@ -101,27 +101,54 @@ def select_device(listing, serial, authorized):
     return serial
 
 
+PACKAGE_NAME = r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*"
+
+
+def _window_blocks(report):
+    for block in re.split(r"(?m)^[ \t]*Window #\d+ Window\{", report)[1:]:
+        name, sep, body = block.partition("}:")
+        if not sep or "\n" in name:
+            raise PermissionError("Malformed window metadata")
+        kinds = set(re.findall(r"\bty=([A-Z0-9_]+)(?=[\s}]|$)", body))
+        owners = set(re.findall(r"(?<!\S)package=([^\s}]*)", body))
+        kind = next(iter(kinds)) if len(kinds) == 1 else "unknown"
+        owner = next(iter(owners)) if len(owners) == 1 else None
+        if not owner or not re.fullmatch(PACKAGE_NAME, owner, re.ASCII):
+            owner = None
+        yield name, body, kind, owner
+
+
+def window_metadata(report):
+    """Expose only typed fields. Window titles and raw bodies are never returned."""
+    for name, _, kind, owner in _window_blocks(report):
+        if not owner:
+            component = re.fullmatch(r"[a-fA-F0-9]+ u\d+ (" + PACKAGE_NAME + r")/[\w.$]+",
+                                     name, re.ASCII)
+            owner = component[1] if component else "unknown"
+        yield kind, owner
+
+
 def window_id(report, package):
-    """Accept one focused base application and no other visible surfaces."""
+    """Accept one focused base application and recognized system surfaces."""
     component = re.escape(package) + r"/[\w.$]+"
     focus = re.findall(r"mCurrentFocus=Window\{([a-fA-F0-9]+ u0 " + component + r")\}", report)
     app = re.findall(r"mFocusedApp=ActivityRecord\{\S+ u0 (" + component + r")\s", report)
     if (report.count("mCurrentFocus=") != 1 or report.count("mFocusedApp=") != 1
             or len(focus) != 1 or len(app) != 1 or focus[0].split()[-1] != app[0]):
         raise PermissionError("Uncertain foreground application")
-    blocks = re.split(r"(?m)^\s*Window #\d+ Window\{", report)[1:]
     found = False
-    for block in blocks:
-        name, _, body = block.partition("}:")
+    for name, body, kind, owner in _window_blocks(report):
         if name != focus[0]:
             if ("mHasSurface=false" in body and "isOnScreen=true" not in body
                     and "isVisible=true" not in body):
                 continue
             # System bars are not application windows.
-            if re.search(r"\bty=(STATUS_BAR|NAVIGATION_BAR)\b", body):
+            if kind in ("STATUS_BAR", "NAVIGATION_BAR"):
+                continue
+            if kind == "NAVIGATION_BAR_PANEL" and owner == "com.android.systemui":
                 continue
             raise PermissionError("Unverified extra window")
-        if (found or not re.search(r"\bty=BASE_APPLICATION\b", body)
+        if (found or kind != "BASE_APPLICATION" or (owner and owner != package)
                 or "mHasSurface=true" not in body or "isOnScreen=true" not in body
                 or "isVisible=true" not in body or re.search(r"\b(?:FLAG_)?SECURE\b", body)):
             raise PermissionError("Protected or ambiguous foreground window")
@@ -146,11 +173,20 @@ class AdbDevice:
             raise RuntimeError("ADB command failed")
         return result.stdout
 
+    def _window_report(self):
+        return self._run(["adb", "-s", self.serial, "shell", "dumpsys window"])
+
     def _window(self, scope):
         if not permitted(scope):
             raise PermissionError("Package denied")
-        return window_id(self._run(["adb", "-s", self.serial, "shell", "dumpsys window"]),
-                         scope.package)
+        return window_id(self._window_report(), scope.package)
+
+    def _dump_once(self):
+        output = self._run(["adb", "-s", self.serial, "shell", "-tt",
+                            "uiautomator dump /dev/tty"])
+        if not output.strip() or output.strip().startswith("ERROR: could not get idle state"):
+            raise RuntimeError("UI dump unavailable")
+        return re.sub(r"UI (?:hierchary|hierarchy) dumped to: /dev/tty\s*$", "", output.strip())
 
     def _observe(self, scope, *, approved=False):
         self._last = None
@@ -161,15 +197,11 @@ class AdbDevice:
             if attempt and self._window(scope) != window:
                 raise PermissionError("Foreground changed")
             try:
-                output = self._run(["adb", "-s", self.serial, "shell", "-tt",
-                                    "uiautomator dump /dev/tty"])
+                xml = self._dump_once()
             except (subprocess.TimeoutExpired, RuntimeError):
                 continue
             if self._window(scope) != window:
                 raise PermissionError("Foreground changed during observation")
-            if not output.strip() or output.strip().startswith("ERROR: could not get idle state"):
-                continue
-            xml = re.sub(r"UI (?:hierchary|hierarchy) dumped to: /dev/tty\s*$", "", output.strip())
             self._serial += 1
             screen = parse_screen(xml, scope.package, self._serial, android=True, window=window)
             self._last = scope, screen

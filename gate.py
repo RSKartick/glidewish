@@ -43,7 +43,7 @@ def covered(node, screen):
     x, y = node.point
     ancestors = set(screen.ancestors(node))
     for other in screen.nodes:
-        if other.id == node.id or other.id in ancestors:
+        if other.id == node.id or other.id in ancestors or not other.usable_bounds:
             continue
         left, top, right, bottom = other.bounds
         if left <= x < right and top <= y < bottom:
@@ -57,7 +57,7 @@ def locate(screen, original):
     if len(matches) != 1:
         return None
     node = matches[0]
-    if not node.clickable or node.is_password or covered(node, screen):
+    if not node.usable_bounds or not node.clickable or node.is_password or covered(node, screen):
         return None
     return node
 

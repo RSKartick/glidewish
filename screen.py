@@ -23,7 +23,7 @@ def parse_screen(xml, package, obs_id, *, android=False, window=""):
             raise ValueError
         if android:
             role = a["class"]
-            match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", a["bounds"])
+            match = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", a["bounds"])
             if not match:
                 raise ValueError
             bounds = tuple(map(int, match.groups()))
@@ -35,8 +35,7 @@ def parse_screen(xml, package, obs_id, *, android=False, window=""):
                 raise ValueError
             role, bounds = a["role"], tuple(map(int, a["bounds"].split(",")))
             desc, resource, enabled = a.get("desc", ""), a.get("resource", ""), True
-        x, y, right, bottom = bounds
-        if not (0 <= x < right <= 65535 and 0 <= y < bottom <= 65535):
+        if len(bounds) != 4 or max(bounds) > 65535:
             raise ValueError
         if not role.strip() or "dialog" in role.casefold():
             raise ValueError
@@ -48,6 +47,8 @@ def parse_screen(xml, package, obs_id, *, android=False, window=""):
             raise PermissionError("Authentication or permission prompt")
         node = Node(len(nodes)+1, role, "", bounds, flag(a["clickable"]) and enabled,
                     private, resource, parent, flag(a.get("focused", "false")))
+        if not node.usable_bounds:
+            node = replace(node, clickable=False)
         nodes.append(node)
         for child in element:
             sub = visit(child, node.id, private, depth+1)
