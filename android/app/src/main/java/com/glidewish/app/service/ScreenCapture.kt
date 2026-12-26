@@ -1,5 +1,12 @@
 package com.glidewish.app.service
 
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import com.glidewish.app.access.GlidewishAccessibilityService
+import com.glidewish.app.access.ScreenPrivacy
+import androidx.core.graphics.scale
+import androidx.core.graphics.createBitmap
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -20,9 +27,9 @@ import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.min
 
-class ScreenCapture(
+internal class ScreenCapture(
     private val context: Context,
-    private val onFrame: (ByteArray, Int, Int) -> Unit,
+    private val onFrame: (ByteArray, ScreenPrivacy) -> Unit,
 ) {
     private val thread = HandlerThread("GlidewishScreen").apply { start() }
     private val handler = Handler(thread.looper)
@@ -124,10 +131,11 @@ class ScreenCapture(
             try {
                 if (!shouldEncode() || !pacer.accept(SystemClock.elapsedRealtime(), forceNext.getAndSet(false)))
                     return@setOnImageAvailableListener
-                val frame = encode(image) ?: return@setOnImageAvailableListener
+                val privacy = GlidewishAccessibilityService.instance?.privacy() ?: ScreenPrivacy(blocked = true)
+                val frame = encode(image, privacy, size) ?: return@setOnImageAvailableListener
                 latestVisualSignature = frame.visual
                 frameSeq = frameSeq + 1
-                if (running) onFrame(frame.jpeg, width, height)
+                if (running) onFrame(frame.jpeg, privacy)
             } catch (_: Exception) {
             } finally {
                 try {
@@ -144,7 +152,7 @@ class ScreenCapture(
         forceNext.set(true)
     }
 
-    private fun encode(image: Image): EncodedFrame? {
+    private fun encode(image: Image, privacy: ScreenPrivacy, size: Pair<Int, Int>): EncodedFrame? {
         val plane = image.planes.firstOrNull() ?: return null
         val buffer = plane.buffer
         val pixelStride = plane.pixelStride
@@ -153,10 +161,19 @@ class ScreenCapture(
         val height = image.height
         val rowPadding = rowStride - pixelStride * width
         val paddedWidth = width + rowPadding / pixelStride
-        val bitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+        val bitmap = createBitmap(paddedWidth, height)
         bitmap.copyPixelsFromBuffer(buffer)
         val cropped = if (paddedWidth == width) bitmap else Bitmap.createBitmap(bitmap, 0, 0, width, height)
         if (cropped !== bitmap) bitmap.recycle()
+        // Mask before either the comparison signature or JPEG is generated.
+        if (privacy.blocked) {
+            cropped.eraseColor(Color.BLACK)
+        } else if (privacy.masks.isNotEmpty()) {
+            val canvas = Canvas(cropped)
+            canvas.scale(width.toFloat() / size.first, height.toFloat() / size.second)
+            val paint = Paint().apply { color = Color.BLACK }
+            privacy.masks.forEach { canvas.drawRect(it, paint) }
+        }
         val visual = visualSignature(cropped)
         val output = ByteArrayOutputStream()
         cropped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)
@@ -165,7 +182,7 @@ class ScreenCapture(
     }
 
     private fun visualSignature(bitmap: Bitmap): IntArray {
-        val small = Bitmap.createScaledBitmap(bitmap, VISUAL_GRID, VISUAL_GRID, true)
+        val small = bitmap.scale(VISUAL_GRID, VISUAL_GRID, true)
         val pixels = IntArray(VISUAL_GRID * VISUAL_GRID)
         small.getPixels(pixels, 0, VISUAL_GRID, 0, 0, VISUAL_GRID, VISUAL_GRID)
         if (small !== bitmap) small.recycle()

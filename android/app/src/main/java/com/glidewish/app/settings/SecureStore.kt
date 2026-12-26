@@ -1,5 +1,6 @@
 package com.glidewish.app.settings
 
+import androidx.core.content.edit
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -42,16 +43,16 @@ object SecureStore {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val trimmed = normalizeApiKey(value)
         if (trimmed.isEmpty()) {
-            prefs.edit().remove(VALUE_NAME).remove(IV_NAME).apply()
+            prefs.edit { remove(VALUE_NAME).remove(IV_NAME) }
             return
         }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val ciphertext = cipher.doFinal(trimmed.toByteArray(Charsets.UTF_8))
-        prefs.edit()
-            .putString(VALUE_NAME, Base64.encodeToString(ciphertext, Base64.NO_WRAP))
-            .putString(IV_NAME, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
-            .apply()
+        prefs.edit {
+            putString(VALUE_NAME, Base64.encodeToString(ciphertext, Base64.NO_WRAP))
+            putString(IV_NAME, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+        }
     }
 
     fun loadApiKey(context: Context): String {

@@ -1,5 +1,6 @@
 package com.glidewish.app.session
 
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -10,6 +11,7 @@ import java.util.Locale
 
 data class SessionUiState(
     val running: Boolean = false,
+    val backgroundPending: Boolean = false,
     val status: String = "Idle",
     val userText: String = "",
     val modelText: String = "",
@@ -22,6 +24,17 @@ object SessionBus {
 
     fun startSession() {
         _state.value = SessionUiState(running = true, status = "Starting voice session…")
+    }
+
+    // Trigger once after capture and the microphone have started. Reopening settings
+    // during an existing session must never push the activity away a second time.
+    fun captureStarted() {
+        _state.update { if (it.running) it.copy(backgroundPending = true) else it }
+    }
+
+    fun consumeBackgroundRequest(): Boolean {
+        val previous = _state.getAndUpdate { it.copy(backgroundPending = false) }
+        return previous.running && previous.backgroundPending
     }
 
     fun setStatus(status: String) {
@@ -45,7 +58,7 @@ object SessionBus {
     }
 
     fun finishSession(status: String = "Idle") {
-        _state.update { it.copy(running = false, status = status) }
+        _state.update { it.copy(running = false, backgroundPending = false, status = status) }
     }
 
     fun log(message: String) {

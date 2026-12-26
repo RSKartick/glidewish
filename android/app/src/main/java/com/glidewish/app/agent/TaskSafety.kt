@@ -32,8 +32,8 @@ object TaskSafety {
     }
 
     private val action = Regex("""\b(?:close|dismiss|remove|clear|swipe away)\b""")
-    private val destination = Regex("""\s+(?:from|out of|in)\s+(?:the\s+|my\s+)?(?:recents|recent apps?|phone tabs?|background(?: apps?| tabs?| tasks?)?|app switcher)\b""")
-    private val negative = Regex("""\b(?:not|never|don't|dont|do not|keep|leave|without|except)\b""")
+    private val destination = Regex("""\s+(?:from|out of|in)\s+(?:the\s+|my\s+)?(?:recents|recent apps?|phone tabs?|back\s*ground(?: apps?| tabs?| tasks?|(?=\s*(?:$|[.,!?])))|app switcher)\b""")
+    private val negative = Regex("""\b(?:not|never|cancel|stop|never mind|don't|dont|do not|keep|leave|without|except)\b""")
 
     private val references = setOf("it", "that", "thatapp", "thisapp", "theapp", "lastapp", "previousapp", "app")
 

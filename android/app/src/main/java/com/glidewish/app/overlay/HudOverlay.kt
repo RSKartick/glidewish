@@ -1,5 +1,7 @@
 package com.glidewish.app.overlay
 
+import android.graphics.drawable.InsetDrawable
+import android.view.ViewConfiguration
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -34,8 +36,8 @@ class HudOverlay(
     private var field: EditText? = null
     private var muted = false
     private fun dp(n: Int) = (context.resources.displayMetrics.density * n).toInt()
-    private var right = dp(12)
-    private var top = dp(48)
+    private var right = dp(6)
+    private var top = dp(36)
     private val mint = 0xff74f5d2.toInt()
     private val coral = 0xffff8e88.toInt()
 
@@ -52,58 +54,148 @@ class HudOverlay(
             setOnClickListener { action() }
         }
 
+    internal fun bounds(): Area? {
+        val v = view ?: return null
+        val xy = IntArray(2)
+        v.getLocationOnScreen(xy)
+        return Area(xy[0] - dp(6), xy[1] - dp(6), xy[0] + v.width + dp(6), xy[1] + v.height + dp(6))
+    }
+
+    private fun floatingParams(width: Int, height: Int) = LayoutParams(width, height,
+        LayoutParams.TYPE_APPLICATION_OVERLAY, LayoutParams.FLAG_NOT_FOCUSABLE or
+            LayoutParams.FLAG_NOT_TOUCH_MODAL or LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+        PixelFormat.TRANSLUCENT).apply {
+        gravity = Gravity.TOP or Gravity.END
+        x = right
+        y = top
+        title = "Glidewish controls"
+    }
+
+    internal fun avoid(target: Area?) {
+        if (target == null) return
+        val display = context.resources.displayMetrics
+        val rtl = context.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        val size = dp(48)
+        val x = if (rtl) right else display.widthPixels - size - right
+        if (Area(x, top, x + size, top + size).overlap(target) > 0) {
+            right = if (right < display.widthPixels / 2) (display.widthPixels - size - dp(6)).coerceAtLeast(0) else dp(6)
+        }
+    }
+
     fun show(): Boolean {
         if (!Settings.canDrawOverlays(context)) return false
         if (view != null) return true
-        val bar = LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(5), dp(2), dp(5), dp(2))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(26).toFloat()
-                setColor(0xff101722.toInt())
-                setStroke(dp(1), 0xff37505b.toInt())
-            }
-            elevation = dp(6).toFloat()
-        }
-        val params = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
-            LayoutParams.TYPE_APPLICATION_OVERLAY, LayoutParams.FLAG_NOT_FOCUSABLE or
-                LayoutParams.FLAG_NOT_TOUCH_MODAL or LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT).apply {
-            gravity = Gravity.TOP or Gravity.RIGHT
-            x = right
-            y = top
-            title = "Glidewish controls"
-        }
-        val grip = button("⠿", "Move controls", 0xffa0afc2.toInt()) {}
-        var dx = 0f
-        var dy = 0f
-        grip.setOnTouchListener { _, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { dx = right + e.rawX; dy = top - e.rawY }
-                MotionEvent.ACTION_MOVE -> {
-                    val metrics = context.resources.displayMetrics
-                    right = (dx - e.rawX).toInt().coerceIn(0, (metrics.widthPixels - bar.width).coerceAtLeast(0))
-                    top = (dy + e.rawY).toInt().coerceIn(dp(28), (metrics.heightPixels - bar.height - dp(32)).coerceAtLeast(dp(28)))
-                    params.x = right
-                    params.y = top
-                    runCatching { wm.updateViewLayout(bar, params) }
+        val size = dp(48)
+        val lp = floatingParams(size, size)
+        val rtl = context.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        val stop = object : LinearLayout(context) {
+            private val slop = ViewConfiguration.get(context).scaledTouchSlop
+            private var downX = 0f
+            private var downY = 0f
+            private var initialX = 0
+            private var initialY = 0
+            private var dragging = false
+            private var held = false
+            private val hold = Runnable {
+                if (isAttachedToWindow && !dragging) {
+                    held = true
+                    performLongClick()
                 }
             }
-            true
+
+            override fun onDetachedFromWindow() {
+                removeCallbacks(hold)
+                super.onDetachedFromWindow()
+            }
+
+            fun position(x: Int, y: Int) {
+                val display = resources.displayMetrics
+                right = x.coerceIn(0, (display.widthPixels - size).coerceAtLeast(0))
+                top = y.coerceIn(dp(26), (display.heightPixels - size - dp(28)).coerceAtLeast(dp(26)))
+                lp.x = right
+                lp.y = top
+                if (isAttachedToWindow) runCatching { wm.updateViewLayout(this, lp) }
+            }
+
+            override fun performClick(): Boolean = super.performClick()
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = event.rawX
+                        downY = event.rawY
+                        initialX = right
+                        initialY = top
+                        dragging = false
+                        held = false
+                        postDelayed(hold, ViewConfiguration.getLongPressTimeout().toLong())
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = event.rawX - downX
+                        val dy = event.rawY - downY
+                        if (!dragging && dx * dx + dy * dy > slop * slop) {
+                            dragging = true
+                            removeCallbacks(hold)
+                        }
+                        if (dragging && !held) position(initialX + (if (rtl) dx else -dx).toInt(), initialY + dy.toInt())
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        removeCallbacks(hold)
+                        if (!dragging && !held && isAttachedToWindow) performClick()
+                    }
+                    MotionEvent.ACTION_CANCEL -> removeCallbacks(hold)
+                }
+                return true
+            }
+        }.apply {
+            gravity = Gravity.CENTER
+            contentDescription = "Stop session. Hold for microphone and typing controls."
+            background = InsetDrawable(GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0x99101b2c.toInt())
+                setStroke(dp(1).coerceAtLeast(1), if (muted) coral else 0x88ffffff.toInt())
+            }, dp(7))
+            addView(View(context).apply {
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(3).toFloat()
+                    setColor(if (muted) coral else Color.WHITE)
+                }
+            }, LinearLayout.LayoutParams(dp(12), dp(12)))
+            setOnClickListener { onStop() }
+            setOnLongClickListener { showTools(); true }
+            position(right, top)
         }
-        bar.addView(grip)
-        bar.addView(button(if (muted) "Muted" else "● Mic", if (muted) "Unmute" else "Mute",
+        return attach(stop, lp)
+    }
+
+    private fun showTools() {
+        hide()
+        val bar = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, dp(4), 0)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(0xf0101722.toInt())
+                setStroke(dp(1), 0x6674f5d2)
+            }
+        }
+        fun collapse() { hide(); show() }
+        bar.addView(button("×", "Collapse controls", Color.WHITE, ::collapse))
+        bar.addView(button(if (muted) "Muted" else "Mic", if (muted) "Unmute" else "Mute",
             if (muted) coral else mint) {
             muted = !muted
             onMute(muted)
-            hide()
-            show()
+            collapse()
         })
         bar.addView(button("Aa", "Type a command", Color.WHITE) {
-            if (canEdit()) edit() else Toast.makeText(context, "Wait for Glidewish to finish this step", Toast.LENGTH_SHORT).show()
+            if (canEdit()) edit() else Toast.makeText(context, "Wait for this step to finish", Toast.LENGTH_SHORT).show()
         })
-        bar.addView(button("■ Stop", "Stop session", coral, onStop))
-        return attach(bar, params)
+        bar.addView(button("■", "Stop session", coral, onStop))
+        val lp = floatingParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+        lp.x = minOf(right, (context.resources.displayMetrics.widthPixels - dp(230)).coerceAtLeast(0))
+        if (attach(bar, lp)) {
+            bar.postDelayed({ if (view === bar) collapse() }, 5000L)
+        } else show()
     }
 
     private fun attach(bar: LinearLayout, params: LayoutParams): Boolean = try {
@@ -166,7 +258,9 @@ class HudOverlay(
         }
         field = input
         input.requestFocus()
-        input.postDelayed({ if (field === input) ime.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT) }, 130)
+        @Suppress("DEPRECATION") // Preserve implicit keyboard behavior on older Android versions.
+        val flags = if (android.os.Build.VERSION.SDK_INT >= 37) 0 else InputMethodManager.SHOW_IMPLICIT
+        input.postDelayed({ if (field === input) ime.showSoftInput(input, flags) }, 130)
     }
 
     fun hide() {

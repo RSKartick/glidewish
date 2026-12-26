@@ -1,5 +1,8 @@
 package com.glidewish.app.overlay
 
+import androidx.core.graphics.withTranslation
+import android.graphics.Path
+import android.graphics.Color
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -22,6 +25,22 @@ internal class PointerOverlay(private val service: AccessibilityService) {
         var started = 0L
         private val dp = resources.displayMetrics.density
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+        // Local origin is the actual tap point. The rounded tail extends down and right.
+        private val arrow = Path().apply {
+            moveTo(0f, 1.6f)
+            quadTo(-0.15f, -0.8f, 1.9f, 0.4f)
+            lineTo(19.9f, 13.4f)
+            quadTo(22.1f, 15.1f, 19.3f, 15.7f)
+            lineTo(12.9f, 16.8f)
+            lineTo(17.5f, 26.3f)
+            quadTo(18.1f, 27.6f, 16.8f, 28.2f)
+            lineTo(13.6f, 29.7f)
+            quadTo(12.3f, 30.3f, 11.7f, 29f)
+            lineTo(7.1f, 19.5f)
+            lineTo(2.6f, 24.1f)
+            quadTo(0.7f, 26f, 0.6f, 23.3f)
+            close()
+        }
         private val origin = IntArray(2)
         init {
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -38,33 +57,25 @@ internal class PointerOverlay(private val service: AccessibilityService) {
                 if (alpha <= 0f) continue
                 val x = s.x(t)
                 val y = s.y(t)
-                val dark = 0xff062438.toInt()
-                val mint = 0xff2dd4bf.toInt()
-                fun ink(color: Int, opacity: Float, width: Float = 0f) {
-                    paint.color = color
-                    paint.alpha = (255 * alpha * opacity).toInt()
-                    paint.style = if (width > 0f) Paint.Style.STROKE else Paint.Style.FILL
-                    paint.strokeWidth = width * dp
+                val elapsed = (t - s.start).coerceAtLeast(0L)
+                val press = if (s.moving) 0f else (1f - kotlin.math.abs(elapsed - 90f) / 90f).coerceAtLeast(0f)
+                val scale = dp * (1f - 0.13f * press)
+                canvas.withTranslation(x, y) {
+                    // Keep the entire cursor visible close to the right and bottom edges.
+                    val flipX = maxOf(s.fromX, s.toX) > width - 24 * dp
+                    val flipY = maxOf(s.fromY, s.toY) > height - 33 * dp
+                    canvas.scale(if (flipX) -scale else scale, if (flipY) -scale else scale)
+                    paint.strokeJoin = Paint.Join.ROUND
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 3.2f
+                    paint.color = 0xff111827.toInt()
+                    paint.alpha = (255 * alpha).toInt()
+                    canvas.drawPath(arrow, paint)
+                    paint.style = Paint.Style.FILL
+                    paint.color = Color.WHITE
+                    paint.alpha = (255 * alpha).toInt()
+                    canvas.drawPath(arrow, paint)
                 }
-                if (s.moving) {
-                    val tail = minOf(t, s.start + s.duration) - 170
-                    ink(dark, 0.55f, 6f)
-                    canvas.drawLine(s.x(tail), s.y(tail), x, y, paint)
-                    ink(mint, 0.95f, 3f)
-                    canvas.drawLine(s.x(tail), s.y(tail), x, y, paint)
-                }
-                val pulse = ((t - s.start).toFloat() / (s.end - s.start)).coerceIn(0f, 1f)
-                val radius = (if (s.moving) 13f else 10f + 19f * pulse) * dp
-                ink(mint, 0.22f)
-                canvas.drawCircle(x, y, radius, paint)
-                ink(dark, 0.7f, 4f)
-                canvas.drawCircle(x, y, radius, paint)
-                ink(mint, 1f, 2f)
-                canvas.drawCircle(x, y, radius, paint)
-                ink(dark, 1f)
-                canvas.drawCircle(x, y, 6f * dp, paint)
-                ink(android.graphics.Color.WHITE, 1f)
-                canvas.drawCircle(x, y, 4f * dp, paint)
             }
             if (strokes.any { t < it.end }) postInvalidateOnAnimation()
         }

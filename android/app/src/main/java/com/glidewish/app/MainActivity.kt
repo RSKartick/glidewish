@@ -1,5 +1,7 @@
 package com.glidewish.app
 
+import com.glidewish.app.overlay.CaptionOverlay
+import androidx.core.net.toUri
 import android.Manifest
 import android.app.Activity
 import android.content.Context
@@ -7,7 +9,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.media.projection.MediaProjectionConfig
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -114,7 +115,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = GlidewishColors) {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    GlidewishScreen()
+                    GlidewishScreen { moveTaskToBack(true) }
                 }
             }
         }
@@ -122,11 +123,20 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun GlidewishScreen() {
+private fun GlidewishScreen(background: () -> Unit) {
     val context = LocalContext.current
     val session by SessionBus.state.collectAsStateWithLifecycle()
+    LaunchedEffect(session.backgroundPending) {
+        if (session.backgroundPending && SessionBus.consumeBackgroundRequest()) background()
+    }
 
     var preview by remember { mutableStateOf<HudOverlay?>(null) }
+    DisposableEffect(preview) {
+        val controls = preview
+        val demo = controls?.let { CaptionOverlay(context, preview = true) { it.bounds() } }
+        demo?.show("Drag the square to move it. Hold for Mic and Aa.")
+        onDispose { demo?.release() }
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
@@ -145,7 +155,7 @@ private fun GlidewishScreen() {
     var showKey by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var refreshTick by remember { mutableIntStateOf(0) }
-    var allowPrivateScreens by remember { mutableStateOf(AppSettings.allowPrivateScreens(context)) }
+    var allowPrivateBrowsing by remember { mutableStateOf(AppSettings.allowPrivateBrowsing(context)) }
     var confirmRiskyActions by remember { mutableStateOf(AppSettings.confirmRiskyActions(context)) }
     var showPointer by remember { mutableStateOf(AppSettings.showPointer(context)) }
     var showCaptions by remember { mutableStateOf(AppSettings.showCaptions(context)) }
@@ -282,9 +292,6 @@ private fun GlidewishScreen() {
         SessionCard(
             running = session.running,
             status = session.status,
-            userText = session.userText,
-            modelText = session.modelText,
-            logs = session.logs,
         )
 
         Spacer(Modifier.height(16.dp))
@@ -316,9 +323,11 @@ private fun GlidewishScreen() {
         Spacer(Modifier.height(10.dp))
         Text(
             if (session.running) "Screen sharing is active. Stop ends the session."
-            else "Shares your screen and microphone with Gemini. Android asks before each session.",
+            else "Shares your screen and microphone with Gemini. After permission, Glidewish moves to the background.",
             color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp, lineHeight = 18.sp
         )
+        Spacer(Modifier.height(12.dp))
+        SessionDetails(session)
         if (!session.running && overlayGranted) {
             TextButton(onClick = {
                 if (preview != null) {
@@ -418,14 +427,14 @@ private fun GlidewishScreen() {
                     )
                     SetupRow(
                         title = "Floating controls",
-                        detail = "Drag the grip to move the bar. Tap Mic to mute, Aa to type, or Stop to finish. Also enables captions and approvals.",
+                        detail = "Tap the floating square to stop. Drag it to move, or hold for Mic and Aa. Also enables captions and approvals.",
                         granted = overlayGranted,
                         actionLabel = if (overlayGranted) "Granted" else "Allow",
                         onAction = {
                             context.startActivity(
                                 Intent(
                                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                    Uri.parse("package:${context.packageName}")
+                                    "package:${context.packageName}".toUri()
                                 )
                             )
                         },
@@ -466,7 +475,7 @@ private fun GlidewishScreen() {
             Column(modifier = Modifier.padding(16.dp)) {
                 ToggleRow(
                     title = "Show gesture pointer",
-                    detail = "A teal ring marks taps and a moving trail shows the direction of swipes and scrolling.",
+                    detail = "A rounded white arrow points to taps and follows swipes and scrolling.",
                     checked = showPointer,
                     warning = false,
                     onCheckedChange = {
@@ -487,7 +496,7 @@ private fun GlidewishScreen() {
                     detail = when {
                         !showCaptions -> "Off — no captions are shown while Glidewish replies."
                         !overlayGranted -> "On — needs \"Floating controls\" (Display over other apps) permission to show captions over apps."
-                        else -> "On - a small solid-black two-line caption with white text appears only while Glidewish replies and hides itself after about 2 seconds. With the keyboard open it sits at the top so it never covers the toolbar above the keyboard."
+                        else -> "Replies appear near the last action and move away from controls and the keyboard. Captions disappear automatically."
                     },
                     checked = showCaptions,
                     warning = false,
@@ -528,25 +537,34 @@ private fun GlidewishScreen() {
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = "Always protected",
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Glidewish blocks detected password, banking and verification screens. It hides sensitive notification cards and pauses screen sharing when it cannot isolate them. Keep secrets out of voice commands.",
+                    fontSize = 14.sp,
+                )
+                Spacer(Modifier.height(12.dp))
                 ToggleRow(
-                    title = "See private screens",
-                    detail = if (allowPrivateScreens) {
-                        "On — screens with passwords, banking, authenticators, OTP codes and private-browsing pages will be shared with Gemini. Use only when you need it."
+                    title = "Allow private browsing",
+                    detail = if (allowPrivateBrowsing) {
+                        "Private tabs can be shared with Gemini. Credential and banking protections stay on."
                     } else {
-                        "Off — password fields, banking, wallet, authenticator and private-browsing screens are hidden from Gemini and taps there are blocked locally."
+                        "Hide detected incognito and private tabs. Regular browsing stays available."
                     },
-                    checked = allowPrivateScreens,
-                    warning = allowPrivateScreens,
+                    checked = allowPrivateBrowsing,
+                    warning = allowPrivateBrowsing,
                     onCheckedChange = {
-                        allowPrivateScreens = it
-                        AppSettings.setAllowPrivateScreens(context, it)
+                        allowPrivateBrowsing = it
+                        AppSettings.setAllowPrivateBrowsing(context, it)
                     },
                 )
                 Spacer(Modifier.height(10.dp))
                 ToggleRow(
                     title = "Confirm risky actions",
                     detail = if (confirmRiskyActions) {
-                        "Taps on Send, Buy, Pay, Delete, Call, Transfer, Uninstall and similar buttons pause for a local Allow once / Cancel overlay."
+                        "Taps on Send, Buy, Pay, Delete, Call, Transfer, Uninstall and similar buttons ask once per action. A matching follow-up dialog can share this approval."
                     } else {
                         "Off — risky taps run without a local confirmation overlay. The assistant is still instructed to ask you first."
                     },
@@ -558,7 +576,7 @@ private fun GlidewishScreen() {
                     },
                 )
                 Text(
-                    text = "While a session is active, microphone audio and visible screen frames are sent to Google's Gemini API. You can stop at any time from the notification, the floating pill, or this screen.",
+                    text = "While a session is active, microphone audio and visible screen frames are sent to Google's Gemini API. You can stop at any time from the notification, the floating Stop button, or this screen.",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 6.dp),
@@ -584,7 +602,7 @@ private fun SignalRibbon(running: Boolean) {
     val gradient = remember { Brush.horizontalGradient(listOf(
         Color(0xff7a92ff), Color(0xff56d7ff), Color(0xff6effcc), Color(0xff69b1ff)
     )) }
-    Canvas(Modifier.fillMaxWidth().height(96.dp)) {
+    Canvas(Modifier.fillMaxWidth().height(62.dp)) {
         val t = phase?.value ?: 0.8f
         val mid = size.height / 2
         for (i in 0..60) {
@@ -604,9 +622,6 @@ private fun SignalRibbon(running: Boolean) {
 private fun SessionCard(
     running: Boolean,
     status: String,
-    userText: String,
-    modelText: String,
-    logs: List<String>,
 ) {
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -625,39 +640,8 @@ private fun SessionCard(
             Text(if (status == "Idle") "Ready to start" else status, fontSize = 21.sp,
                 fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface)
             Spacer(Modifier.height(4.dp))
-            Text("Speak or tap Aa to type. Ask “Show me where” to highlight a control.",
+            Text("Hold the floating Stop button for Mic and Aa. Drag to move it.",
                 fontSize = 14.sp, lineHeight = 20.sp, color = Color(0xFFB2C2D9))
-            if (userText.isNotBlank()) {
-                Spacer(Modifier.height(10.dp))
-                Text("You", fontSize = 11.sp, color = Color(0xFF93C5FD), fontWeight = FontWeight.Bold)
-                Text(
-                    text = userText,
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (modelText.isNotBlank()) {
-                Spacer(Modifier.height(8.dp))
-                Text("Glidewish", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                Text(
-                    text = modelText,
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
-            if (logs.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
-                var expanded by remember { mutableStateOf(false) }
-                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Hide activity" else "Recent activity") }
-                logs.takeLast(if (expanded) 10 else 1).forEach { line ->
-                    Text(
-                        text = line,
-                        fontSize = 12.sp,
-                        color = Color(0xFF94A3B8),
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
-                }
-            }
         }
     }
 }

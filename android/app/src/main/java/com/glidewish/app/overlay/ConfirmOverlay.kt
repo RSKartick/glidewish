@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -42,7 +41,7 @@ class ConfirmOverlay(private val context: Context) {
                 timeout?.let { mainHandler.removeCallbacks(it) }
                 root?.let {
                     try {
-                        windowManager.removeView(it)
+                        windowManager.removeViewImmediate(it)
                     } catch (_: Exception) {
                     }
                 }
@@ -89,11 +88,11 @@ class ConfirmOverlay(private val context: Context) {
                 gravity = Gravity.END
             }
             val cancelButton = Button(context).apply {
-                text = "Cancel"
+                setText(android.R.string.cancel)
                 setOnClickListener { finish(false) }
             }
             val allowButton = Button(context).apply {
-                text = "Allow once"
+                setText(com.glidewish.app.R.string.allow_once)
                 setOnClickListener { finish(true) }
             }
             buttonRow.addView(cancelButton)
@@ -103,17 +102,14 @@ class ConfirmOverlay(private val context: Context) {
             card.addView(buttonRow)
             frame.addView(card)
 
-            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            } else {
-                @Suppress("DEPRECATION")
-                WindowManager.LayoutParams.TYPE_PHONE
-            }
+            val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 type,
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_SECURE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START

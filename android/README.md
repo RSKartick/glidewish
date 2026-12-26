@@ -12,7 +12,7 @@ The [Gradle settings](settings.gradle.kts) include only `:app`. The experimental
 
 ## Build and install
 
-Install Android SDK Platform 36. From PowerShell in the `android` directory, adjust these paths for your installation.
+Install Android SDK Platform 37. From PowerShell in the `android` directory, adjust these paths for your installation.
 
 ```powershell
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
@@ -45,6 +45,10 @@ Run unit tests with `.\gradlew.bat testDebugUnitTest`.
 
 Use **Stop session** in the app, the floating controls or the notification's **Stop** action to end the session.
 
+## Floating controls
+
+Use **Preview controls** to try the overlay without recording. Tap the square to stop, drag it to move it, or hold it for microphone and typing controls. The extra controls close after five seconds. Captions move toward the most recent gesture and prefer open space away from text, controls and the keyboard. They may disappear when there is no room.
+
 ## Troubleshooting connection errors
 
 - The client connects to `https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` and lets OkHttp upgrade it to a WebSocket (`wss`). OkHttp's `HttpUrl` rejects literal `wss://` URLs with `null` — the earlier "Invalid API endpoint" error was caused by that, before any request was sent.
@@ -70,7 +74,9 @@ Start in the [app package](app/src/main/java/com/glidewish/app).
 
 During a session, microphone audio, screen frames and requested UI information can reach Gemini. Stop the session before handling sensitive information.
 
-- **See private screens** defaults to off. When Glidewish detects a private screen, it substitutes a black frame and restricts actions. Detection can miss screens or lag behind a transition.
+- **Always protected** blocks detected credentials, authentication and banking screens. Glidewish masks the keyboard and sensitive notification cards before JPEG encoding and omits protected nodes from the UI tree. When it detects sensitive content that cannot be isolated, it withholds the screen.
+- **Allow private browsing** defaults to off. It only applies to detected private tabs. The old blanket opt-in has no effect.
+- A local approval can cover one matching final dialog in the same app. Changed details, expired approvals and ambiguous prompts do not inherit it. Android and other apps retain their own confirmations.
 - **Confirm risky actions** defaults to on. Check the target and scope in the local prompt before allowing an action. If a required prompt cannot be displayed, the action is blocked.
 - The device stores the API key using Android Keystore. Keep keys out of source files, builds and bug reports.
 

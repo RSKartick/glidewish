@@ -3,4 +3,5 @@
     <string name="app_name">Glidewish</string>
     <string name="accessibility_label">Glidewish screen control</string>
     <string name="accessibility_description">Lets Glidewish read what is on screen and tap, swipe and type on your behalf while a voice session is active.</string>
+    <string name="allow_once">Allow once</string>
 </resources>

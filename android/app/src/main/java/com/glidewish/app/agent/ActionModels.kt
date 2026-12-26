@@ -25,7 +25,7 @@ object ToolSchema {
         .put(
             declaration(
                 name = "tap",
-                description = "Tap the screen at normalized coordinates on the latest screenshot. x and y are in the range 0..1000 relative to the whole screen image (0,0 is top-left; 1000,1000 is bottom-right; includes any keyboard). Prefer tap_text for labeled buttons and tabs. Avoid the phone's system navigation strip at the very bottom unless the user asked for the system Back/Home/Recents button. Never tap Glidewish's own floating stop pill in the top-right corner.",
+                description = "Tap the screen at normalized coordinates on the latest screenshot. x and y are in the range 0..1000 relative to the whole screen image (0,0 is top-left; 1000,1000 is bottom-right; includes any keyboard). Prefer tap_text for labeled buttons and tabs. Avoid the phone's system navigation strip at the very bottom unless the user asked for the system Back/Home/Recents button. Never tap Glidewish's own floating Stop button in the top-right corner.",
                 properties = org.json.JSONObject()
                     .put("x", property("NUMBER", "Horizontal position, 0..1000"))
                     .put("y", property("NUMBER", "Vertical position, 0..1000")),
@@ -93,7 +93,7 @@ object ToolSchema {
         .put(
             declaration(
                 name = "swipe",
-                description = "Swipe or drag from one normalized point to another. Use for precise gestures: sliders (brightness/volume/seek), pulling the notification shade or quick settings down from the top edge, dismissing cards, or dragging selection handles. For drag-and-drop of an icon or card, use a longer duration_ms (700..1500) starting on the item. A downward swipe in the middle of a page only scrolls up - it is not a refresh. For normal scrolling prefer scroll or scroll_to. Never tap Glidewish's own floating stop pill (top-right).",
+                description = "Swipe or drag from one normalized point to another. Use for precise gestures: sliders (brightness/volume/seek), pulling the notification shade or quick settings down from the top edge, dismissing cards, or dragging selection handles. For drag-and-drop of an icon or card, use a longer duration_ms (700..1500) starting on the item. A downward swipe in the middle of a page only scrolls up - it is not a refresh. For normal scrolling prefer scroll or scroll_to. Never tap Glidewish's own movable floating Stop button.",
                 properties = org.json.JSONObject()
                     .put("x1", property("NUMBER", "Start horizontal position, 0..1000"))
                     .put("y1", property("NUMBER", "Start vertical position, 0..1000"))
@@ -122,7 +122,7 @@ object ToolSchema {
         .put(
             declaration(
                 name = "scroll_to",
-                description = "Repeatedly scroll until reaching the edge of the current content and stop when the screen stops changing (max ~10 steps). edge: TOP = top of a page/feed/list; BOTTOM = bottom of it; START = leftmost home screen page/carousel item; END = rightmost home screen page/carousel item. To refresh a pull-to-refresh feed: call scroll_to TOP, then call scroll DOWN once. For home screen pages, press_key HOME first, then scroll_to START for the first page or scroll_to END for the last page (for a middle page: scroll_to START, then scroll LEFT once per page).",
+                description = "Scroll toward an edge in a bounded batch, waiting for delayed content. A stall does not confirm an edge. edge: TOP = top of a page/feed/list; BOTTOM = bottom of it; START = leftmost home screen page/carousel item; END = rightmost home screen page/carousel item. To refresh a pull-to-refresh feed: call scroll_to TOP, then call scroll DOWN once. For home screen pages, press_key HOME first, then scroll_to START for the first page or scroll_to END for the last page (for a middle page: scroll_to START, then scroll LEFT once per page).",
                 properties = org.json.JSONObject()
                     .put(
                         "edge",
@@ -137,7 +137,7 @@ object ToolSchema {
         .put(
             declaration(
                 name = "tap_text",
-                description = "Find a visible UI element by its text or content description and tap it. Prefer exact labels. It searches the topmost window first (the app, an open notification shade, quick settings, a dialog or a system window) and then other visible windows. Use this before raw coordinates whenever a button, tab, menu item, notification action, quick-settings tile or toolbar control is readable (including app tabs like 'Home', formatting controls above the keyboard such as 'Font', 'Bold', 'Italic', and labels like 'Close tab', 'Clear all', 'Tabs', 'Flashlight', 'Wi-Fi'). It does not tap the phone's system navigation buttons or Glidewish's stop pill.",
+                description = "Find a visible UI element by its text or content description and tap it. Prefer exact labels. It searches the topmost window first (the app, an open notification shade, quick settings, a dialog or a system window) and then other visible windows. Use this before raw coordinates whenever a button, tab, menu item, notification action, quick-settings tile or toolbar control is readable (including app tabs like 'Home', formatting controls above the keyboard such as 'Font', 'Bold', 'Italic', and labels like 'Close tab', 'Clear all', 'Tabs', 'Flashlight', 'Wi-Fi'). It does not tap the phone's system navigation buttons or Glidewish's Stop button.",
                 properties = org.json.JSONObject()
                     .put("text", property("STRING", "Visible text or label to tap"))
                     .put("delete_scope", property("STRING", "For WhatsApp Delete only, set everyone only when explicitly requested. Default me handles both taps.")),
@@ -250,7 +250,7 @@ object ToolSchema {
         .put(
             declaration(
                 name = "get_ui_tree",
-                description = "Read a compact list of the visible UI: labels, editable fields, clickable elements and [scrollable] containers with normalized (0..1000) tap coordinates. Lists each visible window separately (topmost app/active window first, plus any open notification shade, quick settings or system window, and app windows behind Glidewish's floating stop pill), and notes whether the keyboard is open. Use this when text/icons are hard to read from the screenshot, to find exact labels for tap_text, to read notifications or quick-settings tiles, or to locate formatting/font controls, close buttons, tabs, refresh buttons and toggles.",
+                description = "Read a compact list of the visible UI: labels, editable fields, clickable elements and [scrollable] containers with normalized (0..1000) tap coordinates. Lists each visible window separately (topmost app/active window first, plus any open notification shade, quick settings or system window, and app windows behind Glidewish's floating Stop button), and notes whether the keyboard is open. Use this when text/icons are hard to read from the screenshot, to find exact labels for tap_text, to read notifications or quick-settings tiles, or to locate formatting/font controls, close buttons, tabs, refresh buttons and toggles.",
                 properties = org.json.JSONObject(),
                 required = emptyList()
             )

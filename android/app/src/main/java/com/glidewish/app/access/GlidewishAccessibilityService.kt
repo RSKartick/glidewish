@@ -1,5 +1,10 @@
 package com.glidewish.app.access
 
+import com.glidewish.app.overlay.Area
+import com.glidewish.app.overlay.CaptionScene
+import com.glidewish.app.agent.PrivacyRules
+import com.glidewish.app.settings.AppSettings
+import androidx.core.net.toUri
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
@@ -48,16 +53,58 @@ class GlidewishAccessibilityService : AccessibilityService() {
     }
 
     fun clearPointer() {
+        focusPoint = null
         if (pointer.isInitialized()) pointer.value.clear()
     }
 
+    @Volatile private var focusPoint: Pair<Long, Area>? = null
+
+    // Only geometry leaves this method. No labels, pixels or chat content are retained.
+    internal fun captionScene(): CaptionScene {
+        val controls = mutableListOf<Area>()
+        val content = mutableListOf<Area>()
+        val size = realSize()
+        val gap = (resources.displayMetrics.density * 6).toInt()
+        var visited = 0
+        fun visit(node: AccessibilityNodeInfo, depth: Int) {
+            if (++visited > 350 || depth > 32) return
+            if (node.isVisibleToUser) {
+                val r = Rect().also(node::getBoundsInScreen)
+                if (!r.isEmpty && r.height() < size.y * 0.55f && r.intersects(0, 0, size.x, size.y)) {
+                    val area = Area(r.left - gap, r.top - gap, r.right + gap, r.bottom + gap)
+                    if (node.isFocused || node.isEditable || node.isClickable || node.isCheckable) controls.add(area)
+                    else if (node.childCount == 0 || node.text != null || node.contentDescription != null) content.add(area)
+                }
+            }
+            for (i in 0 until node.childCount) {
+                if (visited >= 350) break
+                node.getChild(i)?.let { visit(it, depth + 1) }
+            }
+        }
+        for ((_, root) in allWindowRoots()) {
+            if (root.packageName?.toString() != packageName) visit(root, 0)
+        }
+        return CaptionScene(recentTarget(), controls, content, imeTopInsetPx())
+    }
+
+    internal fun recentTarget() = focusPoint?.takeIf {
+        android.os.SystemClock.elapsedRealtime() - it.first < 5000L
+    }?.second
+
     private fun indicate(strokes: List<PointerStroke>) {
+        strokes.lastOrNull()?.let {
+            val r = (resources.displayMetrics.density * 36).toInt()
+            val x = it.toX.toInt()
+            val y = it.toY.toInt()
+            focusPoint = android.os.SystemClock.elapsedRealtime() to Area(x - r, y - r, x + r, y + r)
+        }
         // A display failure must never trigger a second input.
         runCatching { pointer.value.show(strokes) }
     }
 
     fun clickNode(node: AccessibilityNodeInfo, hold: Boolean = false): Boolean {
         val bounds = Rect().also(node::getBoundsInScreen)
+        if (node.privateField() || privacy().blocks(bounds.exactCenterX(), bounds.exactCenterY())) return false
         val action = if (hold) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
         val accepted = node.performAction(action)
         if (accepted && !bounds.isEmpty) indicate(listOf(PointerStroke(
@@ -104,6 +151,13 @@ class GlidewishAccessibilityService : AccessibilityService() {
 
     private suspend fun performGesture(vararg strokes: PointerStroke): Boolean =
         suspendCancellableCoroutine { continuation ->
+            val guard = privacy()
+            if (guard.blocked || strokes.any { stroke ->
+                    guard.blocks(stroke.fromX, stroke.fromY) || guard.blocks(stroke.toX, stroke.toY)
+                }) {
+                continuation.resume(false)
+                return@suspendCancellableCoroutine
+            }
             val builder = GestureDescription.Builder()
             for (s in strokes) {
                 val path = Path().apply {
@@ -343,6 +397,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
     suspend fun tapText(query: String): ActionResult {
         val wanted = query.trim()
         if (wanted.isEmpty()) return ActionResult(false, "No text to tap", 200L)
+        if (PrivacyRules.secretInput(wanted)) return ActionResult(false, "Protected input")
         val target = findTextTarget(wanted)
             ?: return ActionResult(false, "No visible element matched '$wanted'", 200L)
         if (target.label.lowercase().let { it == "send" || it.startsWith("send message") || it.startsWith("delete") } &&
@@ -407,17 +462,13 @@ class GlidewishAccessibilityService : AccessibilityService() {
             val labels = if (node.isPassword) {
                 listOfNotNull(
                     node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() },
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        node.hintText?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                    } else null
+                    node.hintText?.toString()?.trim()?.takeIf { it.isNotEmpty() }
                 ).distinct()
             } else {
                 listOfNotNull(
                     node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() },
                     node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() },
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        node.hintText?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                    } else null
+                    node.hintText?.toString()?.trim()?.takeIf { it.isNotEmpty() }
                 ).distinct()
             }
             // Prefer the nearest clickable node/item, and judge its size instead of the
@@ -658,7 +709,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
                 }
                 if (score == 0) continue
                 val isOn = when {
-                    node.isCheckable -> node.isChecked
+                    node.isCheckable -> node.checkedOnDevice()
                     text.equals("on", true) || stateDesc.equals("on", true) -> true
                     text.equals("off", true) || stateDesc.equals("off", true) -> false
                     else -> null
@@ -807,7 +858,18 @@ class GlidewishAccessibilityService : AccessibilityService() {
         }.getOrNull()
     }
 
-    suspend fun closeRecentTask(appName: String, request: String, last: LastHomeApp?): ActionResult {
+    internal fun recentAppName(proposal: String): String {
+        if (!proposal.contains('.') || proposal.contains(' ')) return proposal
+        return runCatching {
+            @Suppress("DEPRECATION")
+            val info = packageManager.getApplicationInfo(proposal, 0)
+            packageManager.getApplicationLabel(info).toString().trim().ifBlank { proposal }
+        }.getOrDefault(proposal)
+    }
+
+    suspend fun closeRecentTask(
+        appName: String, request: String, last: LastHomeApp?, stillRequested: () -> Boolean
+    ): ActionResult {
         val resolved = TaskSafety.resolve(request, appName, last, android.os.SystemClock.elapsedRealtime())
         if (resolved == null) {
             return ActionResult(false, "No explicit request to remove this app from Recents. For ordinary close use press_key HOME and leave the card intact.", 0L)
@@ -824,13 +886,18 @@ class GlidewishAccessibilityService : AccessibilityService() {
             delay(500)
         }
         var cards = settledCards()
+        if (cards.isEmpty() && stillRequested()) {
+            delay(250)
+            cards = settledCards()
+        }
+        if (cards.isEmpty()) return stop("Recents has no readable card labels yet.")
         val size = realSize()
         fun target() = TaskSafety.index(cards.map { it.label }, query)?.let { cards[it] }
         fun visibleTarget() = cards.any { TaskSafety.matches(it.label, query) }
         fun signature() = cards.sortedBy { it.bounds.left }.map { it.label to it.bounds.centerX() / 20 }
         // Move one card at a time. Reversing must cover the return trip as well.
         val found = TaskSafety.scan(::visibleTarget, ::signature) { right ->
-            if (!isRecentsVisible()) return@scan false
+            if (!stillRequested() || !isRecentsVisible()) return@scan false
             val from = if (right) 320f else 680f
             if (!swipeNormalized(from, 550f, 1000f - from, 550f, 390L).ok) return@scan false
             delay(300)
@@ -840,6 +907,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
         if (!found) return stop("Card not found in the scanned pages. Nothing closed.")
         val candidate = target() ?: return stop("No unique matching card found in the scanned pages. Nothing closed.")
         val center = candidate.bounds.exactCenterX() / size.x
+        if (!stillRequested()) return stop("Request changed.")
         if (center !in 0.32f..0.68f) {
             val from = if (center < 0.5f) 300f else 700f
             if (!swipeNormalized(from, 550f, 1000f - from, 550f, 390L).ok) return stop("Could not center the card.")
@@ -853,7 +921,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
         if (card.label != candidate.label || bounds.width() < size.x * 0.4f || bounds.height() < size.y * 0.25f ||
             bounds.width() > size.x * 0.98f || x.toFloat() !in size.x * 0.32f..size.x * 0.68f ||
             y !in 1 until size.y || cards.any { it != card && it.bounds.contains(x, y) } ||
-            !isRecentsVisible() || findRecentsCards() != cards) {
+            !isRecentsVisible() || findRecentsCards() != cards || !stillRequested()) {
             return stop("Card position or identity uncertain.")
         }
         val ok = performGesture(PointerStroke(x.toFloat(), y.toFloat(), x.toFloat(), size.y * 0.08f, 320))
@@ -972,6 +1040,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
     private fun focusedInputNode(): AccessibilityNodeInfo? = focusedField()?.node
 
     fun typeText(text: String): ActionResult {
+        if (PrivacyRules.secretInput(text)) return ActionResult(false, "Possible code or credential blocked")
         if (text.isEmpty()) return ActionResult(false, "No text to type", 200L)
         if (topAppRoot() == null && rootInActiveWindow == null) {
             return ActionResult(false, "Could not read the active window", 200L)
@@ -982,6 +1051,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
             return ActionResult(false, "No focused text field. Tap the text field first.", 200L)
         }
         val focused = field.node
+        if (focused.privateField() || isSensitiveScreen()) return ActionResult(false, "Protected field")
 
         val arguments = Bundle().apply {
             putCharSequence(
@@ -1001,6 +1071,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
         )
         if (set) return ActionResult(true, "Entered text into the focused field", 400L)
 
+        if (isSensitiveScreen() || focused.privateField()) return ActionResult(false, "Protected field")
         val clipSet = try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("Glidewish", text))
@@ -1010,7 +1081,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
         }
         if (clipSet) {
             val pasted = try {
-                focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                !isSensitiveScreen() && !focused.privateField() && focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
             } catch (_: Exception) {
                 false
             }
@@ -1033,6 +1104,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
         val arguments = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
         }
+        if (focused.privateField() || isSensitiveScreen()) return ActionResult(false, "Protected field")
         val cleared = try {
             focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
         } catch (_: Exception) {
@@ -1238,6 +1310,8 @@ class GlidewishAccessibilityService : AccessibilityService() {
         } ?: return ActionResult(false, "App not found: $app", 200L)
 
         return try {
+            if (PrivacyRules.protectedApp(match.packageName) || PrivacyRules.protectedApp(match.label))
+                return ActionResult(false, "Protected app")
             val launch = pm.getLaunchIntentForPackage(match.packageName)
                 ?: Intent(Intent.ACTION_MAIN)
                     .addCategory(Intent.CATEGORY_LAUNCHER)
@@ -1253,10 +1327,11 @@ class GlidewishAccessibilityService : AccessibilityService() {
     fun openUrl(url: String): ActionResult {
         val trimmed = url.trim()
         val uri = try {
-            android.net.Uri.parse(trimmed)
+            trimmed.toUri()
         } catch (_: Exception) {
             return ActionResult(false, "Invalid URL", 200L)
         }
+        if (PrivacyRules.protectedApp(uri.host.orEmpty())) return ActionResult(false, "Protected site")
         val scheme = uri.scheme?.lowercase(Locale.ROOT)
         if (scheme != "http" && scheme != "https") {
             return ActionResult(false, "Only http and https URLs are allowed", 200L)
@@ -1297,63 +1372,34 @@ class GlidewishAccessibilityService : AccessibilityService() {
         return bestLabel
     }
 
-    fun isSensitiveScreen(): Boolean {
-        // Check every visible app/system window (e.g. an open shade over a banking app),
-        // skipping Glidewish's own overlays. Fail closed if nothing can be inspected.
-        val roots = mutableListOf<AccessibilityNodeInfo>()
-        try {
+    internal fun privacy(): ScreenPrivacy {
+        val hidden = ScreenPrivacy(blocked = true)
+        return try {
+            val masks = mutableListOf<Rect>()
+            val owners = mutableListOf<Pair<Int, String>>()
+            val browsing = AppSettings.allowPrivateBrowsing(this)
             for (window in windows) {
-                if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
-                    window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
-                ) continue
-                val root = try {
-                    window.root
-                } catch (_: Exception) {
-                    null
-                } ?: if (window.isActive || window.isFocused ||
-                    window.type == AccessibilityWindowInfo.TYPE_APPLICATION) return true else continue
-                val pkg = root.packageName?.toString().orEmpty()
-                if (pkg == packageName) continue
-                roots.add(root)
+                if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                    // Keyboard suggestions may contain copied codes and personal text.
+                    val keyboard = Rect().also(window::getBoundsInScreen)
+                    if (keyboard.isEmpty) return hidden
+                    masks.add(keyboard)
+                    continue
+                }
+                val root = window.root ?: if (window.isActive || window.isFocused ||
+                    window.type == AccessibilityWindowInfo.TYPE_APPLICATION) return hidden else continue
+                val pkg = root.packageName?.toString() ?: return hidden
+                if (pkg == packageName && window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                owners.add(root.windowId to pkg)
+                if (pkg == packageName || !inspectRoot(root, browsing, masks)) return hidden
             }
+            if (owners.isEmpty()) hidden else ScreenPrivacy(false, masks, owners)
         } catch (_: Exception) {
-            return true
+            hidden
         }
-        if (roots.isEmpty()) {
-            val fallback = rootInActiveWindow ?: return true
-            roots.add(fallback)
-        }
-        for (root in roots) {
-            if (isSensitiveRoot(root)) return true
-        }
-        return false
     }
 
-    private fun isSensitiveRoot(root: AccessibilityNodeInfo): Boolean {
-        val packageName = root.packageName?.toString()?.lowercase(Locale.ROOT).orEmpty()
-        if (SENSITIVE_PACKAGE_HINTS.any { packageName.contains(it) }) return true
-        val nodes = mutableListOf<AccessibilityNodeInfo>()
-        collectNodes(root, nodes, 0)
-        for (node in nodes) {
-            if (!node.isVisibleToUser) continue
-            if (node.isPassword) return true
-            val className = node.className?.toString().orEmpty()
-            val editable = node.isEditable || className.contains("EditText")
-            val text = buildString {
-                append(node.text?.toString().orEmpty())
-                append(' ')
-                append(node.contentDescription?.toString().orEmpty())
-                append(' ')
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    append(node.hintText?.toString().orEmpty())
-                }
-            }.lowercase(Locale.ROOT)
-            if (text.isBlank()) continue
-            if (editable && SENSITIVE_FIELD_REGEX.containsMatchIn(text)) return true
-            if (SENSITIVE_SCREEN_REGEX.containsMatchIn(text)) return true
-        }
-        return false
-    }
+    fun isSensitiveScreen() = privacy().blocked
 
     fun foregroundSummary(): String {
         val root = topAppRoot() ?: return ""
@@ -1387,7 +1433,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
                 val pkg = root.packageName?.toString().orEmpty()
                 if (pkg == packageName) continue
                 val title = try {
-                    window.title?.toString()?.trim().orEmpty()
+                    if (window.type == AccessibilityWindowInfo.TYPE_SYSTEM) "" else window.title?.toString()?.trim().orEmpty()
                 } catch (_: Exception) {
                     ""
                 }
@@ -1409,6 +1455,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
     }
 
     fun dumpUiTree(): String {
+        if (isSensitiveScreen()) return "(protected)"
         val roots = allWindowRoots()
         if (roots.isEmpty()) return "(no active window)"
         val builder = StringBuilder()
@@ -1454,7 +1501,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
                 if (node.isLongClickable) flags.add("long-clickable")
                 if (node.isScrollable) flags.add("scrollable")
                 if (node.isFocused) flags.add("focused")
-                if (node.isChecked) flags.add("checked")
+                if (node.checkedOnDevice()) flags.add("checked")
                 if (node.isSelected) flags.add("selected")
                 val interactive = node.isLongClickable || node.isClickable || node.isEditable || node.isScrollable || hasClickableAncestor(node)
                 if (label.isBlank() && flags.isEmpty() && state.isEmpty() && !node.isClickable && !node.isScrollable) continue
@@ -1523,7 +1570,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
                 else -> ""
             }
             val on = when {
-                node.isCheckable -> node.isChecked
+                node.isCheckable -> node.checkedOnDevice()
                 text.equals("on", true) || state.equals("on", true) -> true
                 text.equals("off", true) || state.equals("off", true) -> false
                 else -> null
@@ -1554,11 +1601,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
             } else {
                 val desc = node.contentDescription?.toString()?.trim().orEmpty()
                 val text = node.text?.toString()?.trim().orEmpty()
-                val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    node.hintText?.toString()?.trim().orEmpty()
-                } else {
-                    ""
-                }
+                val hint = node.hintText?.toString()?.trim().orEmpty()
                 if (desc.isNotEmpty()) pieces.add(desc)
                 if (text.isNotEmpty() && !desc.equals(text, ignoreCase = true) &&
                     !desc.contains(text, ignoreCase = true)
@@ -1622,12 +1665,12 @@ class GlidewishAccessibilityService : AccessibilityService() {
             } else {
                 ""
             }
-            if (text.isEmpty() && desc.isEmpty() && state.isEmpty() && !node.isSelected && !node.isChecked) continue
+            if (text.isEmpty() && desc.isEmpty() && state.isEmpty() && !node.isSelected && !node.checkedOnDevice()) continue
             val rect = Rect().also(node::getBoundsInScreen)
             builder.append(rect.flattenToString())
             builder.append('|').append(text.take(60)).append('~').append(desc.take(60))
                 .append('~').append(state.take(40))
-                .append(if (node.isChecked) "*" else "").append(if (node.isSelected) "^" else "")
+                .append(if (node.checkedOnDevice()) "*" else "").append(if (node.isSelected) "^" else "")
             count++
         }
         builder.append("|ime=").append(imeWindow() != null)
@@ -1653,6 +1696,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
         depth: Int,
     ) {
         if (node == null || depth > 40 || out.size > 600) return
+        if (node.privateField() || node.privateCard()) return
         out.add(node)
         val count = try {
             node.childCount
@@ -1710,19 +1754,6 @@ class GlidewishAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "GlidewishService"
-        private val SENSITIVE_PACKAGE_HINTS = listOf(
-            "bank", "banking", "password", "passwd", "vault", "authenticator",
-            "keepass", "bitwarden", "lastpass", "1password", "dashlane",
-            "paypal", "venmo", "cashapp", "wallet", "paytm", "phonepe",
-            "paisa", "cred", "otp", "2fa"
-        )
-        private val SENSITIVE_FIELD_REGEX = Regex(
-            "\\b(password|passcode|pin|otp|one[- ]time|verification code|security code|cvv|cvc|card number|seed phrase|recovery phrase|private key|social security|ssn)\\b"
-        )
-        private val SENSITIVE_SCREEN_REGEX = Regex(
-            "\\b(incognito|private browsing|private tab|private mode|inprivate)\\b"
-        )
-
         @Volatile
         var instance: GlidewishAccessibilityService? = null
             private set

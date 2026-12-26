@@ -1,7 +1,9 @@
 package com.glidewish.app.access
 
+import com.glidewish.app.agent.matchingDialog
+import com.glidewish.app.agent.ChatStage
+import com.glidewish.app.agent.chatStage
 import android.graphics.Rect
-import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo as Node
 import com.glidewish.app.agent.DocumentTarget
 import com.glidewish.app.agent.Bubble
@@ -15,10 +17,10 @@ internal class ChatScreen(root: Node, nodes: List<Node>) {
     private val visible = nodes.filter { it.isVisibleToUser && !it.isPassword && it.windowId == window }
     private val field = visible.singleOrNull { it.isEditable }
     val draft = field?.let {
-        if (Build.VERSION.SDK_INT >= 26 && it.isShowingHintText) "" else it.text?.toString().orEmpty()
+        if (it.isShowingHintText) "" else it.text?.toString().orEmpty()
     }
     private val search = field?.let {
-        listOf(it.viewIdResourceName, it.contentDescription, if (Build.VERSION.SDK_INT >= 26) it.hintText else null)
+        listOf(it.viewIdResourceName, it.contentDescription, it.hintText)
             .any { value -> value?.contains("search", true) == true }
     } == true
 
@@ -26,9 +28,23 @@ internal class ChatScreen(root: Node, nodes: List<Node>) {
     private fun Node.chain() = generateSequence(this) { it.parent }.take(8)
         .takeWhile { it.isVisibleToUser && !it.isEditable && !it.isPassword && !it.isScrollable }
     private val sendLabels = setOf("send", "send message")
-    private val sendVisible = visible.any { !it.isEditable && it.labels().any(sendLabels::contains) && it.isClickable }
-    val canEnter = ChatChecks.allowEnter(whatsapp, search, sendVisible)
-    val hasDelete = visible.any { it.isClickable && it.labels().any { l -> l.startsWith("delete") } }
+    private val sendVisible by lazy {
+        visible.any { node ->
+            !node.isEditable && node.labels().any(sendLabels::contains) && node.chain().any { it.isClickable }
+        }
+    }
+    private val stage by lazy {
+        chatStage(labels + listOfNotNull(field?.hintText?.toString()), field != null, search, sendVisible)
+    }
+    val messageField get() = stage == ChatStage.COMPOSE || stage == ChatStage.REVIEW
+    val loading get() = visible.any { node ->
+        !node.isEditable && ((node.className == "android.widget.ProgressBar" && node.rangeInfo == null) ||
+            node.labels().any { it.trimEnd('.', '…') in setOf("loading", "loading more", "loading posts", "refreshing", "please wait") })
+    }
+    val canEnter get() = ChatChecks.allowEnter(whatsapp || messageField, search, sendVisible)
+    val hasDelete by lazy {
+        visible.any { it.isClickable && it.labels().any { label -> label.startsWith("delete") } }
+    }
 
     fun button(label: String): Node? {
         val names = if (label in sendLabels) sendLabels else setOf(label)
@@ -44,6 +60,17 @@ internal class ChatScreen(root: Node, nodes: List<Node>) {
         }
     }
 
+    fun contextLabels() = labels.map { it.lowercase() }.toSet()
+
+    fun confirmation(action: String, prior: Set<String>): String? {
+        if (visible.any { it.isEditable || it.isCheckable }) return null
+        val target = matchingDialog(action, prior, contextLabels()) ?: return null
+        val cancel = button("cancel") ?: return null
+        val confirm = button(target) ?: return null
+        if (cancel == confirm || visible.any { it.isEnabled && it.isClickable && it != cancel && it != confirm }) return null
+        return target
+    }
+
     fun navigation(): String = when {
         (filesApp || whatsapp) && labels.any { it.equals("Downloads", true) } ->
             "Downloads visible. Verify the current folder. Use choose_document for a requested file."
@@ -54,7 +81,7 @@ internal class ChatScreen(root: Node, nodes: List<Node>) {
             "Use Browse other documents to reach Android Downloads."
         whatsapp && sendVisible -> "WhatsApp send control visible. Check recipient and draft or document preview."
         whatsapp && field != null -> "WhatsApp text field. Back may hide the keyboard or leave this chat. Use Attach for files."
-        else -> "Back dismisses the top layer or goes up one screen. Reinspect after each Back."
+        else -> stage.hint
     }
 
     fun fileRow(name: String): Node? {
@@ -78,7 +105,7 @@ internal class ChatScreen(root: Node, nodes: List<Node>) {
             val row = node.chain().firstOrNull { it.isLongClickable && it.isEnabled } ?: return@mapNotNull null
             val bounds = Rect().also(row::getBoundsInScreen)
             if (bounds.isEmpty) return@mapNotNull null
-            val selected = node.chain().takeWhile { it != row }.plus(row).any { it.isSelected || it.isChecked }
+            val selected = node.chain().takeWhile { it != row }.plus(row).any { it.isSelected || it.checkedOnDevice() }
             Bubble(text, bounds.top, bounds.bottom, selected) to row
         }.distinct()
     }
@@ -92,4 +119,10 @@ internal class ChatScreen(root: Node, nodes: List<Node>) {
         val selected = targets.filter { it.first.selected }.map { it.second }.distinct()
         return selected.size == 1 && ChatChecks.verified(rows(target.text), target)
     }
+}
+
+internal fun Node.checkedOnDevice(): Boolean {
+    if (android.os.Build.VERSION.SDK_INT >= 36) return checked == Node.CHECKED_STATE_TRUE
+    @Suppress("DEPRECATION") // API 26-35 only expose the Boolean getter.
+    return isChecked
 }
