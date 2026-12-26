@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.background
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -81,6 +82,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -160,6 +162,8 @@ private fun GlidewishScreen(background: () -> Unit) {
     var showPointer by remember { mutableStateOf(AppSettings.showPointer(context)) }
     var showCaptions by remember { mutableStateOf(AppSettings.showCaptions(context)) }
     var speakReplies by remember { mutableStateOf(AppSettings.speakReplies(context)) }
+    var blockedAppsText by remember { mutableStateOf(AppSettings.blockedApps(context).sorted().joinToString(", ")) }
+    var idleMinutesText by remember { mutableStateOf(AppSettings.idleTimeoutMinutes(context).toString()) }
 
     LaunchedEffect(Unit) {
         while (isActive) {
@@ -378,6 +382,10 @@ private fun GlidewishScreen(background: () -> Unit) {
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                         label = { Text("Gemini API key") },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false,
+                        ),
                         visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
                         trailingIcon = {
                             IconButton(onClick = { showKey = !showKey }) {
@@ -564,9 +572,9 @@ private fun GlidewishScreen(background: () -> Unit) {
                 ToggleRow(
                     title = "Confirm risky actions",
                     detail = if (confirmRiskyActions) {
-                        "Taps on Send, Buy, Pay, Delete, Call, Transfer, Uninstall and similar buttons ask once per action. A matching follow-up dialog can share this approval."
+                        "Send, Buy, Pay, Delete, Call, Transfer, Uninstall and similar buttons, links not spoken by you, address-bar typing, Enter submits and non-quick-setting switches ask locally first. Approval shows the app and real target. A matching follow-up dialog can share this approval."
                     } else {
-                        "Off — risky taps run without a local confirmation overlay. The assistant is still instructed to ask you first."
+                        "Off — risky actions run without a local confirmation overlay. Hard blocks (own-app gestures, fuzzy risky taps, protected apps) and screen privacy still apply."
                     },
                     checked = confirmRiskyActions,
                     warning = !confirmRiskyActions,
@@ -574,6 +582,36 @@ private fun GlidewishScreen(background: () -> Unit) {
                         confirmRiskyActions = it
                         AppSettings.setConfirmRiskyActions(context, it)
                     },
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = blockedAppsText,
+                    onValueChange = { value ->
+                        blockedAppsText = value
+                        AppSettings.setBlockedApps(
+                            context,
+                            value.split(',', ' ', '\n', ';').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Private apps (package names, comma separated)") },
+                    supportingText = { Text("Listed apps are hidden from Gemini and blocked from opening. Example: com.whatsapp, com.example.bank") },
+                    singleLine = false,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = idleMinutesText,
+                    onValueChange = { value ->
+                        if (value.length <= 3 && value.all { it.isDigit() }) {
+                            idleMinutesText = value
+                            AppSettings.setIdleTimeoutMinutes(context, value.toIntOrNull() ?: 0)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("End session after idle minutes (0 = never)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )
                 Text(
                     text = "While a session is active, microphone audio and visible screen frames are sent to Google's Gemini API. You can stop at any time from the notification, the floating Stop button, or this screen.",

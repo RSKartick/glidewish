@@ -7,9 +7,12 @@ import com.glidewish.app.agent.PrivacyRules
 internal data class ScreenPrivacy(
     val blocked: Boolean = false,
     val masks: List<Rect> = emptyList(),
-    val windows: List<Pair<Int, String>> = emptyList()
+    val windows: List<Pair<Int, String>> = emptyList(),
+    val truncated: Boolean = false,
 ) {
     fun blocks(x: Float, y: Float) = blocked || masks.any { it.contains(x.toInt(), y.toInt()) }
+    fun intersects(bounds: Rect): Boolean =
+        bounds.width() > 0 && bounds.height() > 0 && masks.any { Rect.intersects(bounds, it) }
 }
 
 internal fun Node.privateField(): Boolean {
@@ -68,9 +71,14 @@ internal fun Node.privateCard(): Boolean {
 // genuinely sensitive content should hide a screen; tree size alone must never do that.
 private const val MAX_INSPECT_NODES = 8000
 
-internal fun inspectRoot(root: Node, browsing: Boolean, masks: MutableList<Rect>): Boolean {
+internal fun inspectRoot(
+    root: Node,
+    browsing: Boolean,
+    masks: MutableList<Rect>,
+    userBlocked: Set<String> = emptySet(),
+): Boolean {
     val pkg = root.packageName?.toString() ?: return false
-    if (PrivacyRules.protectedApp(pkg)) return false
+    if (PrivacyRules.protectedApp(pkg, userBlocked)) return false
     val system = pkg.contains("systemui", true)
     val browser = PrivacyRules.browserApp(pkg)
     val stack = ArrayDeque<Pair<Node, Int>>()
@@ -78,7 +86,8 @@ internal fun inspectRoot(root: Node, browsing: Boolean, masks: MutableList<Rect>
     var count = 0
     while (stack.isNotEmpty()) {
         val (n, depth) = stack.removeLast()
-        if (++count > MAX_INSPECT_NODES) break
+        // A scan that cannot finish must hide the screen, never report it as safe.
+        if (++count > MAX_INSPECT_NODES) return false
         val visible = try {
             n.isVisibleToUser
         } catch (_: Exception) {
@@ -101,8 +110,14 @@ internal fun inspectRoot(root: Node, browsing: Boolean, masks: MutableList<Rect>
                 continue
             }
         }
+        val childCount = try {
+            n.childCount
+        } catch (_: Exception) {
+            0
+        }
+        if (childCount > 0 && depth >= 250) return false
         if (depth < 250) {
-            for (i in 0 until n.childCount) {
+            for (i in 0 until childCount) {
                 val child = try {
                     n.getChild(i)
                 } catch (_: Exception) {

@@ -5,27 +5,46 @@ internal object PrivacyRules {
         "bank", "password", "passwd", "vault", "authenticator", "keepass", "bitwarden",
         "lastpass", "1password", "dashlane", "paypal", "venmo", "cashapp", "wallet",
         "paytm", "phonepe", "paisa", "cred", "otp", "2fa", "yono", "hdfc", "icici",
-        "kotak", "sbi.lotus", "imobile", "axis.mobile", "bhim", "google.android.apps.nbu.paisa"
+        "kotak", "sbi.lotus", "imobile", "axis.mobile", "bhim", "google.android.apps.nbu.paisa",
+        "chase", "zerodha", "aegis", "protonpass", "proton.android.pass", "proton.pass",
+        "digilocker", "maadhaar", "aadhaar", "uidai"
     )
-    private val secrets = Regex("""(?i)\b(passwords?|passwd|passcode|otp|totp|one[- ]?time(?: password| code| pin)?|verification code|verify your identity|verification required|two.factor authentication|one.time passcode|authentication required|enter code|confirm pin|enter your code|secure login|security code|authentication code|login code|cvv|cvc|card number|seed phrase|recovery phrase|private key|social security|ssn|bank account|online banking|netbanking|mobile banking|upi pin|enter (?:your )?pin|unlock pin|mpin|2fa)\b|\bcode\D{0,15}\d{3,}|\b\d{4,8}\b.{0,30}\bcode\b""")
+    private val secrets = Regex("""(?i)\b(passwords?|passwd|passcode|otp|totp|one[- ]?time(?: password| code| pin)?|verification code|verify your identity|verification required|two.factor authentication|one.time passcode|authentication required|enter code|confirm pin|enter your code|secure login|security code|authentication code|login code|cvv|cvc|card number|seed phrase|recovery phrase|private key|social security|ssn|bank account|account number|online banking|netbanking|mobile banking|upi pin|enter (?:your )?pin|unlock pin|mpin|2fa|temporary password|api key|secret key|access token|aadhaar|aadhar|pan card|permanent account number|bank balance|account balance|available balance|card details)\b|\bcode\D{0,15}\d{3,}|\b\d{4,8}\b.{0,30}\bcode\b""")
     private val browsing = Regex("""(?i)\b(incognito|private browsing|private tab|private mode|inprivate)\b""")
     private val messages = Regex("""(?i)\b(messages?|messaging|sms|mms|rcs|inbox|reply|mark as read|chats?|whatsapp|messenger|telegram|instagram|signal|snapchat|discord|gmail|outlook|mail|slack|teams|wechat|viber|dm|bank|banking)\b|\b\d(?:[ -]?\d){3,7}\b""")
     private val standalone = Regex("""\d{4,8}""")
     private val code = Regex("""(?:\d[ -]?){4,8}""")
 
+    private val digit = """[0-9०-९]"""
+    private val fourToEight = """$digit{4,8}"""
+
     // Phrases that mean a genuine credential / verification screen. Kept narrower than
     // [secrets] because this decides whether the WHOLE screen is hidden: words like
     // "password" or a five-digit number in an ordinary article, chat message or order
     // must never turn an app into a "private screen".
-    private val screenSecret = Regex("""(?i)\b(otp|totp|one[- ]?time(?: password| code| pin)?|verification code|verify your identity|verification required|identity verification|two.factor authentication|2fa|mfa|authentication required|authentication code|security code|login code|sign[- ]?in code|confirmation code|passcode|confirm (?:your )?pin|enter (?:your )?pin|unlock pin|upi pin|mpin|cvv|cvc|card number|seed phrase|recovery phrase|private key|social security|ssn|bank account|online banking|netbanking|mobile banking|enter (?:your )?password|password required|current password|confirm password)\b""")
+    private val screenSecret = Regex(
+        """(?i)\b(otp|totp|one[- ]?time(?: password| code| pin)?|verification code|verify your identity|verification required|identity verification|two.factor authentication|2fa|mfa|authentication required|authentication code|security code|login code|sign[- ]?in code|confirmation code|passcode|confirm (?:your )?pin|enter (?:your )?pin|unlock pin|upi pin|mpin|cvv|cvc|card number|card details|seed phrase|recovery phrase|private key|social security|ssn|bank account|account number|online banking|netbanking|mobile banking|enter (?:your )?password|password required|current password|confirm password|temporary password|api key|secret key|access token)\b|ओटीपी|ओ टी पी|सत्यापन कोड|लॉगिन कोड|साइन इन कोड|सुरक्षा कोड|वन टाइम पासवर्ड"""
+    )
 
     // Contexts where "code" + digits is an address, order, coupon or error, not an OTP.
-    private val benignCode = Regex("""(?i)\b(postal|zip|pin ?code|area|country|error|promo|coupon|gift|invite|invitation|referral|offer|discount|product|item|order|tracking|sort|airport|station|store|branch|merchant|status|model|colour|color|dial|isd|std)\b""")
-    private val screenCode = Regex("""(?i)(?:\b(?:verification|security|authentication|login|sign[- ]?in|confirmation|one[- ]?time|otp|2fa|mfa|sms)\s+(?:code|pin)\b.{0,24}\b\d{4,8}\b|\b(?:your|the)\s+(?:code|otp|pin)\b.{0,16}\b\d{4,8}\b|\b\d{4,8}\b.{0,20}\b(?:is your|as your)\s+(?:code|otp|pin)\b|\b(?:code|otp)\s*[:=]\s*\d{4,8}\b)""")
+    private val benignCode = Regex("""(?i)\b(postal|zip|pin ?code|area|country|error|promo|coupon|gift|invite|invitation|referral|offer|discount|product|item|order|tracking|sort|airport|station|store|branch|merchant|status|model|colour|color|dial|isd|std)\b|पिन कोड|पोस्टल|पिनकोड""")
+    private val screenCode = Regex(
+        """(?i)(?:\b(?:verification|security|authentication|login|sign[- ]?in|confirmation|one[- ]?time|otp|2fa|mfa|sms)\s+(?:code|pin)\b.{0,24}\b$fourToEight\b|\b(?:your|the)\s+(?:code|otp|pin)\b.{0,16}\b$fourToEight\b|\b$fourToEight\b.{0,20}\b(?:is your|as your|is the)\s+(?:code|otp|pin)\b|\b(?:code|otp)\s*[:=]\s*$fourToEight\b)"""
+    )
+    // "Use 482913 to sign in", "482913 to log in. Do not share it." and similar OTP wording.
+    private val otpContext = Regex(
+        """(?i)(?:\b$fourToEight\b.{0,40}\b(?:sign\s*in|log\s*in|login|verify|verification|authenticate|do\s+not\s+share|don't\s+share)\b|\b(?:use|enter)\s+(?:this\s+)?(?:code\s+|otp\s+)?$fourToEight\b|\b(?:sign\s*in|log\s*in|login|verify|verification|authenticate|do\s+not\s+share|don't\s+share)\b.{0,40}\b$fourToEight\b|आपका\s+(?:ओटीपी|सत्यापन\s+कोड|कोड).{0,20}$fourToEight|$fourToEight.{0,20}(?:साइन\s*इन|लॉग\s*इन|सत्यापित|साझा\s+न\s+करें))"""
+    )
 
-    private val fieldAuth = Regex("""(?i)\b(password|passwd|passcode|pin|otp|totp|mpin|verification|verify|one[- ]?time|2fa|mfa|cvv|cvc|card number|security code|authentication code|login code|sign[- ]?in code)\b""")
+    // 12-digit Aadhaar, but never the first 12 digits of a 16-digit card-like number.
+    private val aadhaar = Regex("""(?<![0-9])[2-9]$digit{3}[ -]?$digit{4}[ -]?$digit{4}(?![ -]?$digit)(?![0-9])""")
+    private val pan = Regex("""\b[A-Z]{5}[0-9]{4}[A-Z]\b""")
+    private val apiKey = Regex("""\b(?:AIza[0-9A-Za-z_-]{16,}|ghp_[0-9A-Za-z]{16,}|sk-[0-9A-Za-z_-]{16,})\b""")
+    private val cardCandidate = Regex("""(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)""")
+
+    private val fieldAuth = Regex("""(?i)\b(password|passwd|passcode|pin|otp|totp|mpin|verification|verify|one[- ]?time|2fa|mfa|cvv|cvc|card number|card details|security code|authentication code|login code|sign[- ]?in code|api key|secret key|access token|aadhaar|aadhar|account number|temporary password)\b""")
     private val fieldBenign = Regex("""(?i)\b(postal|zip|pin ?code|area|country|promo|coupon|gift|invite|invitation|referral|offer|discount|search|filter|username|user name|email|phone|mobile)\b""")
-    private val fieldStrong = Regex("""(?i)\b(password|passwd|passcode|otp|totp|mpin|cvv|cvc|upi pin|one[- ]?time)\b""")
+    private val fieldStrong = Regex("""(?i)\b(password|passwd|passcode|otp|totp|mpin|cvv|cvc|upi pin|one[- ]?time|verification|verify|security code|authentication|api key|secret key|access token|aadhaar|aadhar|account number|card number|temporary password)\b""")
 
     private val browserApps = listOf(
         "chrome", "brave", "firefox", "mozilla", "msedge", "edge", "opera", "opr",
@@ -36,8 +55,37 @@ internal object PrivacyRules {
     // current page/tab is private (e.g. Brave's home-screen widget says "New Private tab").
     private val browsingAction = Regex("""(?i)^\s*(new|open|add|create|launch|start|use|switch|turn|enable|disable|allow|block|manage|how|learn|show|hide|view|see|edit|settings?|help|support)\b|\b(settings?|help|support|learn more|policy|how to|shortcut)\b""")
 
+    private fun luhnValid(digits: String): Boolean {
+        if (digits.length !in 13..19) return false
+        var sum = 0
+        var double = false
+        for (i in digits.indices.reversed()) {
+            var n = digits[i] - '0'
+            if (n !in 0..9) return false
+            if (double) {
+                n *= 2
+                if (n > 9) n -= 9
+            }
+            sum += n
+            double = !double
+        }
+        return sum % 10 == 0
+    }
+
+    private fun containsCard(text: String): Boolean = cardCandidate.findAll(text).any { match ->
+        luhnValid(match.value.filter(Char::isDigit))
+    }
+
+    private fun containsAadhaar(text: String): Boolean = aadhaar.containsMatchIn(text)
+
+    private fun containsPan(text: String): Boolean = pan.containsMatchIn(text)
+
+    private fun containsApiKey(text: String): Boolean = apiKey.containsMatchIn(text)
+
     fun secretType(type: Int) = (type and 0xfff) in setOf(0x81, 0x91, 0xe1, 0x12)
-    fun protectedApp(name: String) = packages.any { name.contains(it, true) }
+    fun protectedApp(name: String, extra: Set<String> = emptySet()) =
+        packages.any { name.contains(it, true) } ||
+            extra.any { it.isNotBlank() && (name.equals(it, true) || name.contains(it, true)) }
 
     /**
      * True only for content that makes the whole current screen sensitive: credentials,
@@ -48,13 +96,16 @@ internal object PrivacyRules {
         val clean = label.trim()
         if (clean.isEmpty()) return false
         if (screenSecret.containsMatchIn(clean)) return true
+        if (containsAadhaar(clean) || containsPan(clean) || containsApiKey(clean) || containsCard(clean)) return true
+        if (otpContext.containsMatchIn(clean)) return true
         if (benignCode.containsMatchIn(clean)) return false
         return screenCode.containsMatchIn(clean)
     }
 
     fun secretField(hints: String): Boolean {
         val clean = hints.replace('_', ' ')
-        if (fieldBenign.containsMatchIn(clean) && !fieldStrong.containsMatchIn(clean)) return false
+        if (fieldStrong.containsMatchIn(clean)) return true
+        if (fieldBenign.containsMatchIn(clean)) return false
         return fieldAuth.containsMatchIn(clean)
     }
 
@@ -78,11 +129,17 @@ internal object PrivacyRules {
 
     // Legacy combined rule used for notification cards and secret-input detection.
     fun hidden(label: String, privateBrowsing: Boolean) =
-        secrets.containsMatchIn(label) || standalone.matches(label.trim()) && label.trim().length >= 5 || (!privateBrowsing && browsing.containsMatchIn(label))
+        screenSensitive(label) || secrets.containsMatchIn(label) ||
+            standalone.matches(label.trim()) && label.trim().length >= 5 ||
+            (!privateBrowsing && browsing.containsMatchIn(label))
     fun protectedCommand(text: String) = code.matches(text.trim()) ||
+        containsCard(text) || containsAadhaar(text) || containsPan(text) || containsApiKey(text) ||
+        otpContext.containsMatchIn(text) ||
         (secrets.containsMatchIn(text) && (text.any { it.isDigit() } ||
             Regex("""(?i)(?:password|passcode|pin)\s*(?:is\s+|[:=])""").containsMatchIn(text)))
-    fun secretInput(text: String) = code.matches(text.trim()) || secrets.containsMatchIn(text)
+    fun secretInput(text: String) = code.matches(text.trim()) || secrets.containsMatchIn(text) ||
+        containsCard(text) || containsAadhaar(text) || containsPan(text) || containsApiKey(text) ||
+        otpContext.containsMatchIn(text)
     fun privateNotice(label: String) = hidden(label, true) || messages.containsMatchIn(label)
 }
 
@@ -102,7 +159,10 @@ internal data class DialogGrant(
 // scope or unrelated choice must never silently inherit permission.
 internal fun matchingDialog(action: String, prior: Set<String>, dialog: Set<String>): String? {
     if (action !in setOf("delete", "delete message", "erase", "send", "send message", "call",
-            "uninstall", "buy", "pay", "purchase", "transfer", "place order", "publish")) return null
+            "uninstall", "buy", "pay", "purchase", "transfer", "place order", "publish",
+            "submit", "confirm", "accept", "allow", "continue", "install", "share", "post",
+            "book", "withdraw", "reset", "delete account", "remove account", "format",
+            "deactivate account", "clear data", "wipe data")) return null
     if ("cancel" !in dialog) return null
     val final = when {
         action in setOf("delete", "delete message") && "delete for me" in dialog -> "delete for me"
@@ -110,12 +170,12 @@ internal fun matchingDialog(action: String, prior: Set<String>, dialog: Set<Stri
     }
     if (final !in dialog) return null
     val question = setOf("$action?", "confirm $action", "confirm $action?", "are you sure?",
-        "$final?") + if (action.startsWith("delete"))
+        "$final?", "are you sure", "allow?", "ok?") + if (action.startsWith("delete"))
         setOf("delete this message?", "delete message?", "delete this item?") else emptySet()
     val rest = dialog - setOf(final, "cancel")
     if (rest.any { it.contains("everyone") || it.contains("permanent") || it.contains("all devices") }) return null
     if (rest.any { it !in prior && it !in question }) return null
-    if (rest.any { RiskyActions.isRisky(it) && it !in question }) return null
+    if (rest.any { RiskyActions.isRisky(it) && it !in question && it != final }) return null
     if (action in setOf("buy", "pay", "purchase", "transfer", "place order") &&
         rest.none { it in prior && it.any(Char::isDigit) }) return null
     if (action !in setOf("delete", "delete message", "erase") &&

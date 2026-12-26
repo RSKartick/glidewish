@@ -42,6 +42,18 @@ internal class ScreenCapture(
     private val forceNext = java.util.concurrent.atomic.AtomicBoolean()
     var shouldEncode: () -> Boolean = { true }
 
+    // All guarded by the capture-handler thread (volatile for visibility to stop()).
+    @Volatile
+    private var displaySize: Pair<Int, Int> = 2 to 2
+    @Volatile
+    private var captureSize: Pair<Int, Int> = 2 to 2
+    @Volatile
+    private var captureDensity: Int = 1
+    private var pacer = FramePacer()
+    @Volatile
+    private var blackJpeg: ByteArray? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+
     /** Increments whenever a new screen image has been decoded. */
     @Volatile
     var frameSeq: Long = 0L
@@ -66,23 +78,10 @@ internal class ScreenCapture(
             return false
         } ?: return false
 
-        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val size = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.maximumWindowMetrics.bounds
-            Pair(bounds.width(), bounds.height())
-        } else {
-            val metrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(metrics)
-            Pair(metrics.widthPixels, metrics.heightPixels)
-        }
-        val longest = max(size.first, size.second).coerceAtLeast(1)
-        val scale = min(1f, MAX_LONG_SIDE.toFloat() / longest.toFloat())
-        val width = ((size.first * scale).toInt()).coerceAtLeast(2).let { it - (it % 2) }
-        val height = ((size.second * scale).toInt()).coerceAtLeast(2).let { it - (it % 2) }
-
+        val size = currentDisplaySize()
+        val dims = scaledSize(size)
         val imageReader = try {
-            ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            ImageReader.newInstance(dims.first, dims.second, PixelFormat.RGBA_8888, 2)
         } catch (_: Exception) {
             newProjection.stop()
             return false
@@ -95,12 +94,12 @@ internal class ScreenCapture(
             }
         }, handler)
 
-        val density = max(1, (context.resources.displayMetrics.densityDpi * scale).toInt())
+        val density = max(1, (context.resources.displayMetrics.densityDpi * scaleFor(size)).toInt())
         val display = try {
             newProjection.createVirtualDisplay(
                 "GlidewishScreen",
-                width,
-                height,
+                dims.first,
+                dims.second,
                 density,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 imageReader.surface,
@@ -116,13 +115,45 @@ internal class ScreenCapture(
         projection = newProjection
         reader = imageReader
         virtualDisplay = display
+        displaySize = size
+        captureSize = dims
+        captureDensity = density
         running = true
-        val pacer = FramePacer()
+        pacer = FramePacer()
         frameSeq = 0L
         latestVisualSignature = null
+        blackJpeg = null
 
+        attachReader(imageReader)
+        // Rotation/display changes can arrive without a frame on the old reader.
+        try {
+            val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val listener = object : DisplayManager.DisplayListener {
+                override fun onDisplayAdded(displayId: Int) = Unit
+                override fun onDisplayRemoved(displayId: Int) = Unit
+                override fun onDisplayChanged(displayId: Int) {
+                    if (!running) return
+                    val current = currentDisplaySize()
+                    if (current != displaySize) rebuild(current)
+                }
+            }
+            dm?.registerDisplayListener(listener, handler)
+            displayListener = listener
+        } catch (_: Exception) {
+        }
+        return true
+    }
+
+    private fun attachReader(imageReader: ImageReader) {
         imageReader.setOnImageAvailableListener({ ir ->
             if (!running) return@setOnImageAvailableListener
+            // Rotation / display resize: rebuild the reader and virtual display so the
+            // image dimensions, tap coordinates and privacy masks stay aligned.
+            val current = currentDisplaySize()
+            if (current != displaySize) {
+                rebuild(current)
+                return@setOnImageAvailableListener
+            }
             val image = try {
                 ir.acquireLatestImage()
             } catch (_: Exception) {
@@ -131,8 +162,13 @@ internal class ScreenCapture(
             try {
                 if (!shouldEncode() || !pacer.accept(SystemClock.elapsedRealtime(), forceNext.getAndSet(false)))
                     return@setOnImageAvailableListener
+                val expected = captureSize
+                if (image.width != expected.first || image.height != expected.second) {
+                    emitBlack()
+                    return@setOnImageAvailableListener
+                }
                 val privacy = GlidewishAccessibilityService.instance?.privacy() ?: ScreenPrivacy(blocked = true)
-                val frame = encode(image, privacy, size) ?: return@setOnImageAvailableListener
+                val frame = encode(image, privacy) ?: return@setOnImageAvailableListener
                 latestVisualSignature = frame.visual
                 frameSeq = frameSeq + 1
                 if (running) onFrame(frame.jpeg, privacy)
@@ -144,15 +180,91 @@ internal class ScreenCapture(
                 }
             }
         }, handler)
+    }
 
-        return true
+    private fun rebuild(newSize: Pair<Int, Int>) {
+        val display = virtualDisplay ?: return
+        val dims = scaledSize(newSize)
+        val density = max(1, (context.resources.displayMetrics.densityDpi * scaleFor(newSize)).toInt())
+        val newReader = try {
+            ImageReader.newInstance(dims.first, dims.second, PixelFormat.RGBA_8888, 2)
+        } catch (_: Exception) {
+            emitBlack()
+            return
+        }
+        val oldReader = reader
+        try {
+            display.resize(dims.first, dims.second, density)
+            display.surface = newReader.surface
+        } catch (_: Exception) {
+            try {
+                newReader.close()
+            } catch (_: Exception) {
+            }
+            emitBlack()
+            return
+        }
+        displaySize = newSize
+        captureSize = dims
+        captureDensity = density
+        reader = newReader
+        pacer = FramePacer()
+        attachReader(newReader)
+        // A frame from the old geometry must never be interpreted with the new one.
+        emitBlack()
+        try {
+            oldReader?.setOnImageAvailableListener(null, null)
+            oldReader?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun emitBlack() {
+        val jpeg = blackJpeg ?: run {
+            val bitmap = createBitmap(64, 64)
+            bitmap.eraseColor(Color.BLACK)
+            val output = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 50, output)
+            bitmap.recycle()
+            output.toByteArray().also { blackJpeg = it }
+        }
+        if (running) onFrame(jpeg, ScreenPrivacy(blocked = true))
     }
 
     fun requestFrame() {
         forceNext.set(true)
     }
 
-    private fun encode(image: Image, privacy: ScreenPrivacy, size: Pair<Int, Int>): EncodedFrame? {
+    private fun currentDisplaySize(): Pair<Int, Int> {
+        return try {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm.maximumWindowMetrics.bounds
+                max(2, bounds.width()) to max(2, bounds.height())
+            } else {
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealMetrics(metrics)
+                max(2, metrics.widthPixels) to max(2, metrics.heightPixels)
+            }
+        } catch (_: Exception) {
+            displaySize
+        }
+    }
+
+    private fun scaleFor(size: Pair<Int, Int>): Float {
+        val longest = max(size.first, size.second).coerceAtLeast(1)
+        return min(1f, MAX_LONG_SIDE.toFloat() / longest.toFloat())
+    }
+
+    private fun scaledSize(size: Pair<Int, Int>): Pair<Int, Int> {
+        val scale = scaleFor(size)
+        val width = ((size.first * scale).toInt()).coerceAtLeast(2).let { it - (it % 2) }
+        val height = ((size.second * scale).toInt()).coerceAtLeast(2).let { it - (it % 2) }
+        return width to height
+    }
+
+    private fun encode(image: Image, privacy: ScreenPrivacy): EncodedFrame? {
         val plane = image.planes.firstOrNull() ?: return null
         val buffer = plane.buffer
         val pixelStride = plane.pixelStride
@@ -170,7 +282,8 @@ internal class ScreenCapture(
             cropped.eraseColor(Color.BLACK)
         } else if (privacy.masks.isNotEmpty()) {
             val canvas = Canvas(cropped)
-            canvas.scale(width.toFloat() / size.first, height.toFloat() / size.second)
+            val display = displaySize
+            canvas.scale(width.toFloat() / display.first.coerceAtLeast(1), height.toFloat() / display.second.coerceAtLeast(1))
             val paint = Paint().apply { color = Color.BLACK }
             privacy.masks.forEach { canvas.drawRect(it, paint) }
         }
@@ -194,6 +307,14 @@ internal class ScreenCapture(
 
     fun stop() {
         running = false
+        try {
+            displayListener?.let {
+                (context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
+                    ?.unregisterDisplayListener(it)
+            }
+        } catch (_: Exception) {
+        }
+        displayListener = null
         reader?.let {
             try {
                 it.setOnImageAvailableListener(null, null)

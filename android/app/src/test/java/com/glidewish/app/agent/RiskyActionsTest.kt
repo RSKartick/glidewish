@@ -29,4 +29,25 @@ class RiskyActionsTest {
         assertTrue(RiskyActions.isRisky("  SEND! "))
         assertTrue(RiskyActions.isRisky("Delete."))
     }
+
+    @Test
+    fun flagsBroaderRiskyActionsAndHindiLabels() {
+        for (label in listOf("Confirm", "Allow", "Submit", "Share", "Book", "Reset", "Continue", "Accept", "Place order", "Wipe data"))
+            assertTrue(label, RiskyActions.isRisky(label))
+        for (label in listOf("भेजें", "भुगतान", "खरीदें", "डिलीट", "शेयर करें", "अनुमति दें"))
+            assertTrue(label, RiskyActions.isRisky(label))
+        assertFalse(RiskyActions.isRisky("Home"))
+        assertFalse(RiskyActions.isRisky("Back"))
+    }
+
+    @Test
+    fun sensitivePackagesIncludeBanksInstallersAndVending() {
+        assertTrue(RiskyActions.riskyPackage("com.example.bank"))
+        assertTrue(RiskyActions.riskyPackage("com.google.android.vending"))
+        assertTrue(RiskyActions.riskyPackage("com.google.android.permissioncontroller"))
+        assertTrue(RiskyActions.riskyPackage("com.android.packageinstaller"))
+        assertTrue(RiskyActions.riskyPackage("com.paytm.payments"))
+        assertFalse(RiskyActions.riskyPackage("com.example.notes"))
+        assertFalse(RiskyActions.riskyPackage(""))
+    }
 }

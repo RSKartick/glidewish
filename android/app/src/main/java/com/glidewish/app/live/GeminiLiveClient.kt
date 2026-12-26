@@ -27,7 +27,7 @@ interface LiveListener {
 }
 
 class GeminiLiveClient(
-    apiKey: String,
+    private val apiKey: String,
     private val systemPrompt: String,
     private val declarations: JSONArray,
     private val listener: LiveListener,
@@ -59,7 +59,10 @@ class GeminiLiveClient(
             listener.onClosed("Invalid API endpoint")
             return
         }
-        val request = Request.Builder().url(target).build()
+        val request = Request.Builder()
+            .url(target)
+            .header("x-goog-api-key", normalizeApiKey(apiKey))
+            .build()
         synchronized(lock) {
             webSocket = client.newWebSocket(request, socketListener)
         }
@@ -353,10 +356,10 @@ class GeminiLiveClient(
             return trimmed.filterNot { it.isWhitespace() || it == '\u200B' || it == '\uFEFF' }
         }
 
+        // The API key is sent in the x-goog-api-key header so it never appears in URLs/logs.
+        @Suppress("UNUSED_PARAMETER")
         internal fun buildWebSocketUrl(apiKey: String): okhttp3.HttpUrl? =
             LIVE_WEBSOCKET_URL.toHttpUrlOrNull()
-                ?.newBuilder()
-                ?.addQueryParameter("key", normalizeApiKey(apiKey))
-                ?.build()
+        internal const val API_KEY_HEADER = "x-goog-api-key"
     }
 }

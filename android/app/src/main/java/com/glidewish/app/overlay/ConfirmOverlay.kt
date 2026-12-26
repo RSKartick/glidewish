@@ -52,11 +52,13 @@ class ConfirmOverlay(private val context: Context) {
                 setBackgroundColor(0xB3050A12.toInt())
                 isClickable = true
                 isFocusable = true
+                filterTouchesWhenObscured = true
                 setOnClickListener { }
             }
 
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
+                filterTouchesWhenObscured = true
                 setPadding(dp(22), dp(20), dp(22), dp(16))
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
@@ -89,10 +91,12 @@ class ConfirmOverlay(private val context: Context) {
             }
             val cancelButton = Button(context).apply {
                 setText(android.R.string.cancel)
+                filterTouchesWhenObscured = true
                 setOnClickListener { finish(false) }
             }
             val allowButton = Button(context).apply {
                 setText(com.glidewish.app.R.string.allow_once)
+                filterTouchesWhenObscured = true
                 setOnClickListener { finish(true) }
             }
             buttonRow.addView(cancelButton)

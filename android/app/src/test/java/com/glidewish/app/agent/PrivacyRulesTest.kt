@@ -98,6 +98,34 @@ class PrivacyRulesTest {
         assertFalse(PrivacyRules.protectedCommand("Open the calculator"))
     }
 
+    @Test fun extendedCredentialPatternsAndProtectedApps() {
+        assertTrue(PrivacyRules.screenSensitive("Aadhaar 2345 6789 0123"))
+        assertTrue(PrivacyRules.screenSensitive("PAN ABCDE1234F"))
+        assertTrue(PrivacyRules.screenSensitive("Card 4111 1111 1111 1111"))
+        assertTrue(PrivacyRules.screenSensitive("API key AIzaSyA1234567890abcdefghijklmnop"))
+        assertTrue(PrivacyRules.screenSensitive("Your OTP is 482913. Do not share it."))
+        assertTrue(PrivacyRules.screenSensitive("Use 482913 to sign in"))
+        assertTrue(PrivacyRules.screenSensitive("आपका ओटीपी 482913 है"))
+        assertTrue(PrivacyRules.screenSensitive("Temporary password"))
+        assertTrue(PrivacyRules.secretInput("4111 1111 1111 1111"))
+        assertTrue(PrivacyRules.protectedCommand("My card is 4111 1111 1111 1111"))
+
+        // Ordinary numbers and ordinary mentions of these words stay visible.
+        assertFalse(PrivacyRules.screenSensitive("Order 1234567890123"))
+        assertFalse(PrivacyRules.screenSensitive("Track 4111 1111 1111 1112"))
+        assertFalse(PrivacyRules.screenSensitive("Order 123456 is your order number"))
+        assertFalse(PrivacyRules.screenSensitive("Aadhaar card update news"))
+        assertFalse(PrivacyRules.screenSensitive("Apply for PAN card online"))
+        assertFalse(PrivacyRules.screenSensitive("Check your bank balance"))
+        assertFalse(PrivacyRules.secretInput("Meet at 10"))
+
+        for (pkg in listOf("com.chase.app", "com.zerodha.kite", "com.aegis.authenticator",
+                "com.proton.android.pass", "in.gov.uidai.maadhaar", "com.digilocker.app"))
+            assertTrue(pkg, PrivacyRules.protectedApp(pkg))
+        assertTrue(PrivacyRules.protectedApp("com.example.recorder", setOf("com.example.recorder")))
+        assertFalse(PrivacyRules.protectedApp("com.example.recorder", setOf("com.example.other")))
+    }
+
     @Test fun approvalOnlyCoversTheImmediateUnchangedDialog() {
         val grant = DialogGrant("app", 8, "snapshot", "delete", 4000)
         assertTrue(grant.consume("app", 8, "snapshot", "delete", 3999))

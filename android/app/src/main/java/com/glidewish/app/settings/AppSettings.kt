@@ -10,6 +10,8 @@ object AppSettings {
     private const val KEY_SHOW_POINTER = "show_pointer"
     private const val KEY_SHOW_CAPTIONS = "show_captions"
     private const val KEY_SPEAK_REPLIES = "speak_replies"
+    private const val KEY_BLOCKED_APPS = "blocked_apps"
+    private const val KEY_IDLE_TIMEOUT_MINUTES = "idle_timeout_minutes"
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -47,5 +49,21 @@ object AppSettings {
 
     fun setConfirmRiskyActions(context: Context, value: Boolean) {
         prefs(context).edit { putBoolean(KEY_CONFIRM_RISKY_ACTIONS, value) }
+    }
+
+    /** Package names the user marked as private; always hidden and never opened by tools. */
+    fun blockedApps(context: Context): Set<String> =
+        prefs(context).getStringSet(KEY_BLOCKED_APPS, emptySet())?.toSet().orEmpty()
+
+    fun setBlockedApps(context: Context, packages: Set<String>) {
+        prefs(context).edit { putStringSet(KEY_BLOCKED_APPS, packages.map { it.trim() }.filter { it.isNotEmpty() }.toSet()) }
+    }
+
+    /** End the session after this many minutes without user activity; 0 disables the timeout. */
+    fun idleTimeoutMinutes(context: Context): Int =
+        prefs(context).getInt(KEY_IDLE_TIMEOUT_MINUTES, 5).coerceIn(0, 120)
+
+    fun setIdleTimeoutMinutes(context: Context, value: Int) {
+        prefs(context).edit { putInt(KEY_IDLE_TIMEOUT_MINUTES, value.coerceIn(0, 120)) }
     }
 }
