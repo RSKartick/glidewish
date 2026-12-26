@@ -20,6 +20,7 @@ interface LiveListener {
     fun onUserText(text: String)
     fun onModelText(text: String)
     fun onTurnComplete()
+    fun onCancelled(ids: Set<String>)
     fun onInterrupted()
     fun onToolCalls(calls: List<ToolCall>)
     fun onClosed(reason: String)
@@ -64,10 +65,8 @@ class GeminiLiveClient(
         }
     }
 
-    private fun send(message: JSONObject) {
-        synchronized(lock) {
-            webSocket?.send(message.toString())
-        }
+    private fun send(message: JSONObject): Boolean = synchronized(lock) {
+        webSocket?.send(message.toString()) == true
     }
 
     fun sendAudio(pcm: ByteArray) {
@@ -85,8 +84,8 @@ class GeminiLiveClient(
         send(message)
     }
 
-    fun sendVideo(jpeg: ByteArray) {
-        if (!ready || closed || jpeg.isEmpty()) return
+    fun sendVideo(jpeg: ByteArray): Boolean {
+        if (!ready || closed || jpeg.isEmpty()) return false
         val encoded = Base64.encodeToString(jpeg, Base64.NO_WRAP)
         val message = JSONObject().put(
             "realtimeInput",
@@ -97,23 +96,12 @@ class GeminiLiveClient(
                     .put("mimeType", "image/jpeg")
             )
         )
-        send(message)
+        return send(message)
     }
 
-    fun sendText(text: String) {
-        if (!ready || closed) return
-        val turns = JSONArray().put(
-            JSONObject()
-                .put("role", "user")
-                .put("parts", JSONArray().put(JSONObject().put("text", text)))
-        )
-        val message = JSONObject().put(
-            "clientContent",
-            JSONObject()
-                .put("turns", turns)
-                .put("turnComplete", true)
-        )
-        send(message)
+    fun sendText(text: String): Boolean {
+        if (!ready || closed) return false
+        return send(JSONObject().put("realtimeInput", JSONObject().put("text", text)))
     }
 
     fun sendToolResponses(responses: List<Pair<ToolCall, JSONObject>>) {
@@ -163,12 +151,14 @@ class GeminiLiveClient(
                 "systemInstruction",
                 JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
             )
+            .put("realtimeInputConfig", JSONObject().put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS"))
             .put("outputAudioTranscription", JSONObject())
             .put("inputAudioTranscription", JSONObject())
-            .put(
-                "tools",
-                JSONArray().put(JSONObject().put("functionDeclarations", declarations))
-            )
+            .apply {
+                if (declarations.length() > 0) {
+                    put("tools", JSONArray().put(JSONObject().put("functionDeclarations", declarations)))
+                }
+            }
             // Keep long sessions alive: drop the oldest context when screenshots fill the window.
             .put(
                 "contextWindowCompression",
@@ -309,8 +299,9 @@ class GeminiLiveClient(
             }
             return
         }
-        if (json.has("toolCallCancellation")) {
-            return
+        val cancelled = json.optJSONObject("toolCallCancellation") ?: json.optJSONObject("tool_call_cancellation")
+        cancelled?.optJSONArray("ids")?.let { ids ->
+            listener.onCancelled((0 until ids.length()).map { ids.optString(it) }.filter { it.isNotBlank() }.toSet())
         }
         val content = json.optJSONObject("serverContent") ?: return
         if (content.optBoolean("interrupted", false)) listener.onInterrupted()

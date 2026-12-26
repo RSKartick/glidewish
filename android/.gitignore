@@ -3,3 +3,10 @@ local.properties
 **/build/
 *.iml
 .idea/
+.kotlin/
+.cxx/
+.externalNativeBuild/
+*.apk
+*.apks
+*.aab
+*.hprof

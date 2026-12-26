@@ -32,16 +32,8 @@ class ScreenCapture(
     private var virtualDisplay: VirtualDisplay? = null
     @Volatile
     private var running = false
-    @Volatile
-    private var forceNext = false
-    @Volatile
-    private var lastSentAt = 0L
-    @Volatile
-    private var lastFrameAt = 0L
-
-    @Volatile
-    var latestFrame: ByteArray? = null
-        private set
+    private val forceNext = java.util.concurrent.atomic.AtomicBoolean()
+    var shouldEncode: () -> Boolean = { true }
 
     /** Increments whenever a new screen image has been decoded. */
     @Volatile
@@ -69,7 +61,7 @@ class ScreenCapture(
 
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val size = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.currentWindowMetrics.bounds
+            val bounds = wm.maximumWindowMetrics.bounds
             Pair(bounds.width(), bounds.height())
         } else {
             val metrics = DisplayMetrics()
@@ -118,9 +110,7 @@ class ScreenCapture(
         reader = imageReader
         virtualDisplay = display
         running = true
-        lastSentAt = 0L
-        lastFrameAt = 0L
-        latestFrame = null
+        val pacer = FramePacer()
         frameSeq = 0L
         latestVisualSignature = null
 
@@ -132,17 +122,12 @@ class ScreenCapture(
                 null
             } ?: return@setOnImageAvailableListener
             try {
+                if (!shouldEncode() || !pacer.accept(SystemClock.elapsedRealtime(), forceNext.getAndSet(false)))
+                    return@setOnImageAvailableListener
                 val frame = encode(image) ?: return@setOnImageAvailableListener
-                latestFrame = frame.jpeg
                 latestVisualSignature = frame.visual
                 frameSeq = frameSeq + 1
-                val now = SystemClock.elapsedRealtime()
-                val dueToTime = lastSentAt == 0L || now - lastSentAt >= MIN_INTERVAL_MS
-                if (dueToTime || forceNext) {
-                    forceNext = false
-                    lastSentAt = now
-                    onFrame(frame.jpeg, width, height)
-                }
+                if (running) onFrame(frame.jpeg, width, height)
             } catch (_: Exception) {
             } finally {
                 try {
@@ -156,7 +141,7 @@ class ScreenCapture(
     }
 
     fun requestFrame() {
-        forceNext = true
+        forceNext.set(true)
     }
 
     private fun encode(image: Image): EncodedFrame? {
@@ -218,7 +203,6 @@ class ScreenCapture(
         }
         projection = null
         onStopped = null
-        latestFrame = null
         frameSeq = 0L
         latestVisualSignature = null
         try {
@@ -232,7 +216,6 @@ class ScreenCapture(
         // status/navigation details stay readable to the model.
         private const val MAX_LONG_SIDE = 1440
         private const val JPEG_QUALITY = 66
-        private const val MIN_INTERVAL_MS = 650L
         private const val VISUAL_GRID = 16
     }
 }

@@ -6,10 +6,17 @@ object AppSettings {
     private const val PREFS = "glidewish_settings"
     private const val KEY_ALLOW_PRIVATE_SCREENS = "allow_private_screens"
     private const val KEY_CONFIRM_RISKY_ACTIONS = "confirm_risky_actions"
+    private const val KEY_SHOW_POINTER = "show_pointer"
     private const val KEY_SHOW_CAPTIONS = "show_captions"
     private const val KEY_SPEAK_REPLIES = "speak_replies"
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun showPointer(context: Context) = prefs(context).getBoolean(KEY_SHOW_POINTER, true)
+
+    fun setShowPointer(context: Context, value: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHOW_POINTER, value).apply()
+    }
 
     /** Show small live captions of the assistant's short replies over other apps (needs overlay permission). */
     fun showCaptions(context: Context): Boolean =

@@ -19,6 +19,8 @@ class MicCapture(private val onChunk: (ByteArray) -> Unit) {
 
     private var record: AudioRecord? = null
     private var aec: AcousticEchoCanceler? = null
+    var echoCancelled = false
+        private set
     private var thread: Thread? = null
 
     @SuppressLint("MissingPermission")
@@ -46,7 +48,11 @@ class MicCapture(private val onChunk: (ByteArray) -> Unit) {
             return false
         }
         if (AcousticEchoCanceler.isAvailable()) {
-            aec = AcousticEchoCanceler.create(rec.audioSessionId)?.also { it.enabled = true }
+            runCatching {
+                aec = AcousticEchoCanceler.create(rec.audioSessionId)
+                aec?.enabled = true
+                echoCancelled = aec?.enabled == true
+            }
         }
         record = rec
         running = true
@@ -98,6 +104,7 @@ class MicCapture(private val onChunk: (ByteArray) -> Unit) {
             it.release()
         }
         aec = null
+        echoCancelled = false
         record?.release()
         record = null
     }

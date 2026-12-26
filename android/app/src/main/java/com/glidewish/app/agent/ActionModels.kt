@@ -14,12 +14,42 @@ object ToolSchema {
     fun declarations(): org.json.JSONArray = org.json.JSONArray()
         .put(
             declaration(
+                name = "point_at",
+                description = "Highlight an area without touching it. Use for show me where or teach me. Coordinates 0..1000.",
+                properties = org.json.JSONObject()
+                    .put("x", property("NUMBER", "Horizontal center"))
+                    .put("y", property("NUMBER", "Vertical center")),
+                required = listOf("x", "y")
+            )
+        )
+        .put(
+            declaration(
                 name = "tap",
                 description = "Tap the screen at normalized coordinates on the latest screenshot. x and y are in the range 0..1000 relative to the whole screen image (0,0 is top-left; 1000,1000 is bottom-right; includes any keyboard). Prefer tap_text for labeled buttons and tabs. Avoid the phone's system navigation strip at the very bottom unless the user asked for the system Back/Home/Recents button. Never tap Glidewish's own floating stop pill in the top-right corner.",
                 properties = org.json.JSONObject()
                     .put("x", property("NUMBER", "Horizontal position, 0..1000"))
                     .put("y", property("NUMBER", "Vertical position, 0..1000")),
                 required = listOf("x", "y")
+            )
+        )
+        .put(
+            declaration(
+                name = "choose_document",
+                description = "Choose a single exact visible filename from the file picker for WhatsApp. Verify Downloads and recipient first. This does not send. Inspect the preview and use tap_text Send only after approval.",
+                properties = org.json.JSONObject()
+                    .put("filename", property("STRING", "Complete visible filename with extension, no path"))
+                    .put("recipient", property("STRING", "Exact intended WhatsApp chat name or number")),
+                required = listOf("filename", "recipient")
+            )
+        )
+        .put(
+            declaration(
+                name = "select_message",
+                description = "Select one exact visible chat message. Use NEWEST for bottommost or OLDEST for topmost only after checking chat order and reaching the requested end. UNIQUE refuses duplicates. Check selection feedback before deletion.",
+                properties = org.json.JSONObject()
+                    .put("text", property("STRING", "Exact bubble text without sender or timestamp"))
+                    .put("order", property("STRING", "NEWEST, OLDEST or UNIQUE")),
+                required = listOf("text", "order")
             )
         )
         .put(
@@ -109,7 +139,8 @@ object ToolSchema {
                 name = "tap_text",
                 description = "Find a visible UI element by its text or content description and tap it. Prefer exact labels. It searches the topmost window first (the app, an open notification shade, quick settings, a dialog or a system window) and then other visible windows. Use this before raw coordinates whenever a button, tab, menu item, notification action, quick-settings tile or toolbar control is readable (including app tabs like 'Home', formatting controls above the keyboard such as 'Font', 'Bold', 'Italic', and labels like 'Close tab', 'Clear all', 'Tabs', 'Flashlight', 'Wi-Fi'). It does not tap the phone's system navigation buttons or Glidewish's stop pill.",
                 properties = org.json.JSONObject()
-                    .put("text", property("STRING", "Visible text or label to tap")),
+                    .put("text", property("STRING", "Visible text or label to tap"))
+                    .put("delete_scope", property("STRING", "For WhatsApp Delete only, set everyone only when explicitly requested. Default me handles both taps.")),
                 required = listOf("text")
             )
         )
@@ -149,7 +180,7 @@ object ToolSchema {
         .put(
             declaration(
                 name = "press_key",
-                description = "Perform a phone system action or the keyboard Enter key. BACK = previous screen; HOME = go to the launcher home screen; RECENTS = recent apps overview; NOTIFICATIONS = open the notification shade; QUICK_SETTINGS = open quick settings/status bar toggles (Wi-Fi, Bluetooth, flashlight, airplane mode, auto-rotate, Do Not Disturb, hotspot, etc.); DISMISS_SHADE = close the notification shade or quick settings; POWER_MENU = power options; SPLIT_SCREEN = toggle split screen; LOCK_SCREEN = lock the phone; SCREENSHOT = take a screenshot; MEDIA_PLAY_PAUSE = play or pause current media; ENTER = submit/search on the focused text field. Do NOT use HOME to go to an app's home tab/page (tap the app's own 'Home' tab with tap_text instead).",
+                description = "Perform a phone system action or the keyboard Enter key. BACK = previous screen; HOME = leave or close the foreground app while preserving its Recents card; RECENTS = recent apps overview; NOTIFICATIONS = open the notification shade; QUICK_SETTINGS = open quick settings/status bar toggles (Wi-Fi, Bluetooth, flashlight, airplane mode, auto-rotate, Do Not Disturb, hotspot, etc.); DISMISS_SHADE = close the notification shade or quick settings; POWER_MENU = power options; SPLIT_SCREEN = toggle split screen; LOCK_SCREEN = lock the phone; SCREENSHOT = take a screenshot; MEDIA_PLAY_PAUSE = play or pause current media; ENTER = search only in chats. To send a message use tap_text on the visible Send button after confirmation. Do NOT use HOME to go to an app's home tab/page (tap the app's own 'Home' tab with tap_text instead).",
                 properties = org.json.JSONObject()
                     .put(
                         "key",
@@ -210,7 +241,7 @@ object ToolSchema {
         .put(
             declaration(
                 name = "close_recent_task",
-                description = "Close ONE app's task from Recents (the background app switcher): opens Recents if needed, finds the task card with that app's label (scrolling the recents carousel to look for it), and swipes ONLY that card away. Use for 'close Chrome from background', 'close your tab/task from background', etc. Pass app = \"Glidewish\" or \"yourself\" when the user means Glidewish's own task/tab (the assistant itself). It never closes a different app's card and refuses if the target is not found.",
+                description = "Remove one task only for explicit removal from Recents, background tabs or phone tabs. For 'remove that app' after HOME pass app='that app'. For ordinary close or exit use press_key HOME.",
                 properties = org.json.JSONObject()
                     .put("app", property("STRING", "App whose Recents task should be closed, e.g. Chrome, Settings, Notes, Glidewish, or yourself")),
                 required = listOf("app")

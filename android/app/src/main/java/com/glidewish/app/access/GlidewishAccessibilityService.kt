@@ -21,6 +21,10 @@ import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.WindowManager
+import com.glidewish.app.agent.TaskSafety
+import com.glidewish.app.agent.LastHomeApp
+import com.glidewish.app.overlay.PointerOverlay
+import com.glidewish.app.overlay.PointerStroke
 import com.glidewish.app.agent.ActionResult
 import com.glidewish.app.util.Coordinates
 import kotlinx.coroutines.delay
@@ -29,6 +33,38 @@ import java.util.Locale
 import kotlin.coroutines.resume
 
 class GlidewishAccessibilityService : AccessibilityService() {
+
+    private val pointer = lazy { PointerOverlay(this) }
+    fun pointerShowing() = pointer.isInitialized() && pointer.value.showing
+
+    /** Visual demonstration only. Never dispatch an input from the preview. */
+    fun previewPointer() {
+        val size = realSize()
+        val x = size.x * 0.5f
+        indicate(listOf(
+            PointerStroke(x, size.y * 0.68f, duration = 160),
+            PointerStroke(x, size.y * 0.68f, x, size.y * 0.32f, 850, 550)
+        ))
+    }
+
+    fun clearPointer() {
+        if (pointer.isInitialized()) pointer.value.clear()
+    }
+
+    private fun indicate(strokes: List<PointerStroke>) {
+        // A display failure must never trigger a second input.
+        runCatching { pointer.value.show(strokes) }
+    }
+
+    fun clickNode(node: AccessibilityNodeInfo, hold: Boolean = false): Boolean {
+        val bounds = Rect().also(node::getBoundsInScreen)
+        val action = if (hold) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+        val accepted = node.performAction(action)
+        if (accepted && !bounds.isEmpty) indicate(listOf(PointerStroke(
+            bounds.exactCenterX(), bounds.exactCenterY(), duration = if (hold) 480 else 60
+        )))
+        return accepted
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -39,14 +75,16 @@ class GlidewishAccessibilityService : AccessibilityService() {
         // Screen frames come from MediaProjection; the UI tree is read on demand by tool calls.
     }
 
-    override fun onInterrupt() = Unit
+    override fun onInterrupt() = clearPointer()
 
     override fun onUnbind(intent: Intent?): Boolean {
+        clearPointer()
         if (instance === this) instance = null
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        clearPointer()
         if (instance === this) instance = null
         super.onDestroy()
     }
@@ -64,8 +102,17 @@ class GlidewishAccessibilityService : AccessibilityService() {
         }
     }
 
-    private suspend fun performGestureDescription(gesture: GestureDescription): Boolean =
+    private suspend fun performGesture(vararg strokes: PointerStroke): Boolean =
         suspendCancellableCoroutine { continuation ->
+            val builder = GestureDescription.Builder()
+            for (s in strokes) {
+                val path = Path().apply {
+                    moveTo(s.fromX, s.fromY)
+                    if (s.moving) lineTo(s.toX, s.toY)
+                }
+                builder.addStroke(GestureDescription.StrokeDescription(path, s.start, s.duration))
+            }
+            val gesture = builder.build()
             val dispatched = try {
                 dispatchGesture(
                     gesture,
@@ -75,6 +122,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
                         }
 
                         override fun onCancelled(gestureDescription: GestureDescription?) {
+                            clearPointer()
                             if (continuation.isActive) continuation.resume(false)
                         }
                     },
@@ -83,25 +131,24 @@ class GlidewishAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {
                 false
             }
+            if (dispatched) indicate(strokes.toList())
             if (!dispatched && continuation.isActive) continuation.resume(false)
         }
 
-    private suspend fun performGesture(path: Path, durationMs: Long): Boolean {
-        val stroke = GestureDescription.StrokeDescription(
-            path,
-            0L,
-            durationMs.coerceIn(1L, 5000L)
-        )
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return performGestureDescription(gesture)
+    fun pointAt(nx: Float, ny: Float): ActionResult {
+        val size = realSize()
+        val x = Coordinates.toPx(nx, size.x).toFloat()
+        val y = Coordinates.toPx(ny, size.y).toFloat()
+        indicate(listOf(PointerStroke(x, y, duration = 1700)))
+        return if (pointerShowing()) ActionResult(true, "Highlight shown. No tap dispatched.", 0L)
+            else ActionResult(false, "Pointer unavailable or disabled. Explain the location verbally.", 0L)
     }
 
     suspend fun tapNormalized(nx: Float, ny: Float): ActionResult {
         val size = realSize()
         val x = Coordinates.toPx(nx, size.x)
         val y = Coordinates.toPx(ny, size.y)
-        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
-        val ok = performGesture(path, 60L)
+        val ok = performGesture(PointerStroke(x.toFloat(), y.toFloat(), duration = 60L))
         return if (ok) ActionResult(true, "Tapped ($x, $y)", 420L, nx to ny)
         else ActionResult(false, "Tap gesture was cancelled", 150L)
     }
@@ -110,8 +157,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
         val size = realSize()
         val x = Coordinates.toPx(nx, size.x)
         val y = Coordinates.toPx(ny, size.y)
-        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
-        val ok = performGesture(path, durationMs.coerceIn(300L, 2000L))
+        val ok = performGesture(PointerStroke(x.toFloat(), y.toFloat(), duration = durationMs.coerceIn(300L, 2000L)))
         return if (ok) ActionResult(true, "Long-pressed ($x, $y)", 420L, nx to ny)
         else ActionResult(false, "Long-press gesture was cancelled", 150L)
     }
@@ -120,13 +166,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
         val size = realSize()
         val x = Coordinates.toPx(nx, size.x).toFloat()
         val y = Coordinates.toPx(ny, size.y).toFloat()
-        val first = Path().apply { moveTo(x, y) }
-        val second = Path().apply { moveTo(x, y) }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(first, 0L, 50L))
-            .addStroke(GestureDescription.StrokeDescription(second, 150L, 50L))
-            .build()
-        val ok = performGestureDescription(gesture)
+        val ok = performGesture(PointerStroke(x, y, duration = 50), PointerStroke(x, y, duration = 50, start = 150))
         return if (ok) ActionResult(true, "Double-tapped ($x, $y)", 480L, nx to ny)
         else ActionResult(false, "Double-tap gesture was cancelled", 150L)
     }
@@ -141,19 +181,10 @@ class GlidewishAccessibilityService : AccessibilityService() {
         val rawTo = minDim * (if (zoomIn) 0.28f else 0.08f)
         val from = minOf(rawFrom, limit * 0.45f)
         val to = minOf(rawTo, limit * 0.95f)
-        val left = Path().apply {
-            moveTo(cx - from, cy)
-            lineTo(cx - to, cy)
-        }
-        val right = Path().apply {
-            moveTo(cx + from, cy)
-            lineTo(cx + to, cy)
-        }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(left, 0L, 320L))
-            .addStroke(GestureDescription.StrokeDescription(right, 0L, 320L))
-            .build()
-        val ok = performGestureDescription(gesture)
+        val ok = performGesture(
+            PointerStroke(cx - from, cy, cx - to, cy, 320),
+            PointerStroke(cx + from, cy, cx + to, cy, 320)
+        )
         return if (ok) {
             ActionResult(true, if (zoomIn) "Pinched to zoom in" else "Pinched to zoom out", 450L)
         } else {
@@ -169,11 +200,8 @@ class GlidewishAccessibilityService : AccessibilityService() {
         val y1 = Coordinates.toPx(ny1, size.y)
         val x2 = Coordinates.toPx(nx2, size.x)
         val y2 = Coordinates.toPx(ny2, size.y)
-        val path = Path().apply {
-            moveTo(x1.toFloat(), y1.toFloat())
-            lineTo(x2.toFloat(), y2.toFloat())
-        }
-        val ok = performGesture(path, durationMs.coerceIn(100L, 2000L))
+        val ok = performGesture(PointerStroke(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(),
+            durationMs.coerceIn(100L, 2000L)))
         return if (ok) ActionResult(true, "Swiped ($x1,$y1) to ($x2,$y2)", 450L)
         else ActionResult(false, "Swipe gesture was cancelled", 150L)
     }
@@ -279,12 +307,22 @@ class GlidewishAccessibilityService : AccessibilityService() {
      * Scroll a scrollable container through accessibility (no touch gesture, so it never
      * triggers pull-to-refresh or overscroll). Returns false if nothing could be scrolled.
      */
-    fun accessibilityScroll(forward: Boolean): Boolean {
+    fun accessibilityScroll(forward: Boolean, horizontal: Boolean): Boolean {
         val node = findScrollableNode() ?: return false
         val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
         else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
         return try {
-            node.performAction(action)
+            val bounds = Rect().also(node::getBoundsInScreen)
+            val ok = node.performAction(action)
+            if (ok && !bounds.isEmpty) {
+                val scale = if (forward) 0.2f else -0.2f
+                val dx = if (horizontal) bounds.width() * scale else 0f
+                val dy = if (horizontal) 0f else bounds.height() * scale
+                val x = bounds.exactCenterX()
+                val y = bounds.exactCenterY()
+                indicate(listOf(PointerStroke(x + dx, y + dy, x - dx, y - dy, 180)))
+            }
+            ok
         } catch (_: Exception) {
             false
         }
@@ -307,10 +345,14 @@ class GlidewishAccessibilityService : AccessibilityService() {
         if (wanted.isEmpty()) return ActionResult(false, "No text to tap", 200L)
         val target = findTextTarget(wanted)
             ?: return ActionResult(false, "No visible element matched '$wanted'", 200L)
+        if (target.label.lowercase().let { it == "send" || it.startsWith("send message") || it.startsWith("delete") } &&
+            chatScreen()?.whatsapp == true) {
+            return ActionResult(false, "Use the exact chat button label. No fuzzy matches.", 0L)
+        }
         val clickable = target.clickable
         if (clickable != null && clickable.isClickable && target.clickAreaFraction <= 0.35f) {
             val clicked = try {
-                clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                clickNode(clickable)
             } catch (_: Exception) {
                 false
             }
@@ -323,10 +365,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
                 )
             }
         }
-        val path = Path().apply {
-            moveTo(target.tapX.toFloat(), target.tapY.toFloat())
-        }
-        val ok = performGesture(path, 60L)
+        val ok = performGesture(PointerStroke(target.tapX.toFloat(), target.tapY.toFloat()))
         return if (ok) {
             ActionResult(
                 true,
@@ -508,13 +547,12 @@ class GlidewishAccessibilityService : AccessibilityService() {
         }
         val bounds = candidate.bounds
         val clicked = try {
-            candidate.clickNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            clickNode(candidate.clickNode)
         } catch (_: Exception) {
             false
         }
         val tapped = clicked || performGesture(
-            Path().apply { moveTo(bounds.exactCenterX(), bounds.exactCenterY()) },
-            60L
+            PointerStroke(bounds.exactCenterX(), bounds.exactCenterY())
         )
         if (!tapped) {
             return ActionResult(false, "Could not tap the '$query' toggle", 150L)
@@ -656,7 +694,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
         val cards = mutableListOf<RecentsCard>()
         val screenHeight = realSize().y.coerceAtLeast(1)
         val screenWidth = realSize().x.coerceAtLeast(1)
-        val roots = allWindowRoots().map { it.second }.ifEmpty { listOfNotNull(topAppRoot()) }
+        val roots = listOfNotNull(rootInActiveWindow)
         for (root in roots) {
             val nodes = mutableListOf<AccessibilityNodeInfo>()
             collectNodes(root, nodes, 0)
@@ -667,7 +705,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
                 } catch (_: Exception) {
                     ""
                 }
-                if (!rid.endsWith(":id/task_description")) continue
+                if (!rid.endsWith(":id/task_description") && !rid.endsWith(":id/task_view")) continue
                 val subtree = mutableListOf<AccessibilityNodeInfo>()
                 collectNodes(node, subtree, 1)
                 val label = subtree.firstOrNull { child ->
@@ -676,7 +714,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
                     } catch (_: Exception) {
                         ""
                     }
-                    childId.endsWith(":id/label") && !child.text.isNullOrBlank()
+                    (childId.endsWith(":id/label") || childId.endsWith(":id/task_title")) && !child.text.isNullOrBlank()
                 }?.text?.toString()?.trim().orEmpty()
                 if (label.isEmpty()) continue
                 // The card is the clickable container wrapping the task header + snapshot.
@@ -690,7 +728,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
                 while (parent != null && depth < 4) {
                     val pb = Rect()
                     parent.getBoundsInScreen(pb)
-                    if (parent.isClickable && pb.width() > screenWidth * 0.4f &&
+                    if (parent.isClickable && pb.width() > screenWidth * 0.4f && pb.width() < screenWidth * 0.98f &&
                         pb.height() > screenHeight * 0.25f
                     ) {
                         cardNode = parent
@@ -725,8 +763,8 @@ class GlidewishAccessibilityService : AccessibilityService() {
     }
 
     /** True when the Recents / app-switcher overview is currently on screen. */
-    private fun isRecentsVisible(): Boolean {
-        val roots = allWindowRoots().map { it.second }.ifEmpty { listOfNotNull(topAppRoot()) }
+    fun isRecentsVisible(): Boolean {
+        val roots = listOfNotNull(rootInActiveWindow)
         for (root in roots) {
             val nodes = mutableListOf<AccessibilityNodeInfo>()
             collectNodes(root, nodes, 0)
@@ -736,168 +774,95 @@ class GlidewishAccessibilityService : AccessibilityService() {
                 } catch (_: Exception) {
                     ""
                 }
-                if (rid.endsWith(":id/overview_panel") || rid.endsWith(":id/task_description")) return true
+                if (node.isVisibleToUser && (rid.endsWith(":id/overview_panel") ||
+                    rid.endsWith(":id/task_description") || rid.endsWith(":id/task_view"))) return true
             }
         }
         return false
     }
 
-    private fun cardSignature(cards: List<RecentsCard>): String =
-        cards.joinToString("|") { "${it.label.lowercase(Locale.ROOT)}@${it.bounds.centerX()}" }
-
-    private fun matchesRecentsTarget(label: String, query: String, aliases: Set<String>): Int {
-        val normalized = normalize(label)
-        if (normalized.isEmpty()) return 0
-        if (aliases.any { it == normalized }) return 1000
-        for (alias in aliases) {
-            if (alias.length >= 3 && (normalized.contains(alias) || alias.contains(normalized))) return 700
+    /** Wait for card positions to settle, including when the carousel is still snapping. */
+    private suspend fun settledCards(): List<RecentsCard> {
+        var last = findRecentsCards()
+        repeat(6) {
+            delay(110)
+            val current = findRecentsCards()
+            if (current.isNotEmpty() && current == last) return current
+            last = current
         }
-        return 0
+        return emptyList()
     }
 
-    /**
-     * Close ONE app's task from Recents (the background app switcher). Opens Recents if
-     * needed, finds the task card whose visible app label matches [appName] (scrolling the
-     * recents carousel to look for older/newer cards), and swipes ONLY that card away.
-     * "yourself", "your app", "your tab", "glidewish" all target the Glidewish task.
-     * If the target card cannot be identified, nothing is closed.
-     */
-    suspend fun closeRecentTask(appName: String): ActionResult {
-        val raw = appName.trim()
-        if (raw.isEmpty()) return ActionResult(false, "No app name provided", 150L)
-        val ownLabel = ownAppLabel()
-        val ownAliases = setOf(
-            normalize(ownLabel), "glidewish", normalize(packageName),
-            "yourself", "your", "you", "yourapp", "yourtask", "yourtabs", "yourapplication"
-        )
-        val asked = normalize(raw)
-        val ownRequest = asked in ownAliases || asked.contains("yoursel") ||
-            asked.contains("glidewish") || raw.lowercase(Locale.ROOT).contains("your ")
-        val aliases: Set<String> = if (ownRequest) {
-            ownAliases
-        } else {
-            val cleaned = asked
-                .removeSuffix("app").removeSuffix("tabs").removeSuffix("tab").removeSuffix("tasks").removeSuffix("task")
-            setOf(asked, cleaned).filter { it.isNotEmpty() }.toSet()
+    fun recentCardLabels(): List<String> = findRecentsCards().sortedBy { it.bounds.left }.map { it.label }
+
+    fun appBeforeHome(): String? {
+        val root = rootInActiveWindow ?: return null
+        val pkg = root.packageName?.toString() ?: return null
+        if (pkg == packageName || pkg == "com.android.systemui" || isRecentsVisible()) return null
+        return runCatching {
+            val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            if (home.resolveActivity(packageManager)?.packageName == pkg) return null
+            val info = packageManager.getApplicationInfo(pkg, 0)
+            packageManager.getApplicationLabel(info).toString().trim().takeIf { it.isNotEmpty() && it != pkg }
+        }.getOrNull()
+    }
+
+    suspend fun closeRecentTask(appName: String, request: String, last: LastHomeApp?): ActionResult {
+        val resolved = TaskSafety.resolve(request, appName, last, android.os.SystemClock.elapsedRealtime())
+        if (resolved == null) {
+            return ActionResult(false, "No explicit request to remove this app from Recents. For ordinary close use press_key HOME and leave the card intact.", 0L)
+        }
+        val own = ownAppLabel()
+        val query = if (TaskSafety.selfAlias(resolved)) own else resolved
+        fun stop(reason: String) = ActionResult(false, "$reason Do not swipe manually or close another card.", 0L)
+        if (TaskSafety.key(query).isEmpty()) return stop("Specify an app.")
+        if (TaskSafety.matches(own, query) && !TaskSafety.selfRequested(request)) {
+            return stop("Glidewish was not explicitly requested.")
         }
         if (!isRecentsVisible()) {
-            val opened = try {
-                performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
-            } catch (_: Exception) {
-                false
-            }
-            if (!opened) return ActionResult(false, "Could not open Recents", 150L)
-            // Wait for the Recents overview to settle and expose its task cards.
-            var waited = 0
-            while (waited < 900 && findRecentsCards().isEmpty()) {
-                delay(120L)
-                waited += 120
-            }
+            if (!performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)) return stop("Cannot open Recents.")
+            delay(500)
         }
-        var cards = findRecentsCards()
-        fun targetIn(list: List<RecentsCard>): RecentsCard? {
-            var best: RecentsCard? = null
-            var bestScore = 0
-            for (card in list) {
-                val score = matchesRecentsTarget(card.label, raw, aliases)
-                if (score > bestScore) {
-                    bestScore = score
-                    best = card
-                }
-            }
-            return best
+        var cards = settledCards()
+        val size = realSize()
+        fun target() = TaskSafety.index(cards.map { it.label }, query)?.let { cards[it] }
+        fun visibleTarget() = cards.any { TaskSafety.matches(it.label, query) }
+        fun signature() = cards.sortedBy { it.bounds.left }.map { it.label to it.bounds.centerX() / 20 }
+        // Move one card at a time. Reversing must cover the return trip as well.
+        val found = TaskSafety.scan(::visibleTarget, ::signature) { right ->
+            if (!isRecentsVisible()) return@scan false
+            val from = if (right) 320f else 680f
+            if (!swipeNormalized(from, 550f, 1000f - from, 550f, 390L).ok) return@scan false
+            delay(300)
+            cards = settledCards()
+            cards.isNotEmpty()
         }
-        var target = targetIn(cards)
-        // Recents cards are a horizontal carousel: finger RIGHT reveals older cards,
-        // finger LEFT moves toward newer cards. Search both ways without closing anything.
-        if (target == null) {
-            for (i in 0 until 5) {
-                val before = cardSignature(cards)
-                swipeNormalized(300f, 700f, 800f, 700f, 280L)
-                delay(380L)
-                cards = findRecentsCards()
-                target = targetIn(cards)
-                if (target != null || cardSignature(cards) == before) break
-            }
+        if (!found) return stop("Card not found in the scanned pages. Nothing closed.")
+        val candidate = target() ?: return stop("No unique matching card found in the scanned pages. Nothing closed.")
+        val center = candidate.bounds.exactCenterX() / size.x
+        if (center !in 0.32f..0.68f) {
+            val from = if (center < 0.5f) 300f else 700f
+            if (!swipeNormalized(from, 550f, 1000f - from, 550f, 390L).ok) return stop("Could not center the card.")
+            delay(350)
         }
-        if (target == null) {
-            for (i in 0 until 7) {
-                val before = cardSignature(cards)
-                swipeNormalized(800f, 700f, 300f, 700f, 280L)
-                delay(380L)
-                cards = findRecentsCards()
-                target = targetIn(cards)
-                if (target != null || cardSignature(cards) == before) break
-            }
+        cards = settledCards()
+        val card = target() ?: return stop("The requested card moved out of view.")
+        val bounds = card.bounds
+        val x = bounds.centerX()
+        val y = bounds.top + (bounds.height() * 0.62f).toInt()
+        if (card.label != candidate.label || bounds.width() < size.x * 0.4f || bounds.height() < size.y * 0.25f ||
+            bounds.width() > size.x * 0.98f || x.toFloat() !in size.x * 0.32f..size.x * 0.68f ||
+            y !in 1 until size.y || cards.any { it != card && it.bounds.contains(x, y) } ||
+            !isRecentsVisible() || findRecentsCards() != cards) {
+            return stop("Card position or identity uncertain.")
         }
-        if (target == null) {
-            val visible = cards.joinToString(", ") { it.label }.ifEmpty { "(none)" }
-            return ActionResult(
-                false,
-                "No recent task card matching '$appName' was found in Recents (visible: $visible). Nothing was closed; do not close another app's card.",
-                200L
-            )
-        }
-        val card = target
-        val screenSize = realSize()
-        val screenHeight = screenSize.y.coerceAtLeast(1)
-        val minCardHeight = screenHeight * 0.25f
-        if (card.bounds.height() < minCardHeight) {
-            return ActionResult(
-                false,
-                "The '${card.label}' card is only partly visible at the edge of Recents. Swipe it gently toward the center first, then close it. Nothing was closed.",
-                150L
-            )
-        }
-        val minX = screenSize.x * 0.3f
-        val maxX = screenSize.x * 0.7f
-        if (card.bounds.exactCenterX() < minX || card.bounds.exactCenterX() > maxX) {
-            // Bring an off-center card to the middle of Recents before swiping it up.
-            val dx = screenSize.x * 0.5f - card.bounds.exactCenterX()
-            swipeNormalized(
-                (card.bounds.exactCenterX() * 1000f / screenSize.x).coerceIn(100f, 900f),
-                700f,
-                ((card.bounds.exactCenterX() + dx) * 1000f / screenSize.x).coerceIn(100f, 900f),
-                700f,
-                280L
-            )
-            delay(420L)
-        }
-        val startY = card.bounds.top + (card.bounds.height() * 0.62f).toInt()
-        val endY = (screenHeight * 0.08f).toInt()
-        val cx = card.bounds.exactCenterX()
-        val ok = performGesture(
-            Path().apply {
-                moveTo(cx, startY.toFloat())
-                lineTo(cx, endY.toFloat())
-            },
-            320L
-        )
-        if (!ok) {
-            return ActionResult(false, "Could not swipe the '${card.label}' task card", 150L)
-        }
-        delay(500L)
-        val remaining = findRecentsCards()
-        val stillThere = remaining.any {
-            matchesRecentsTarget(it.label, raw, aliases) > 0 &&
-                kotlin.math.abs(it.bounds.centerX() - card.bounds.centerX()) < 40
-        }
-        val point = normalizedPoint(cx.toInt(), startY)
-        return if (stillThere) {
-            ActionResult(
-                false,
-                "Swiped the '${card.label}' card, but it still appears in Recents. Do not swipe another card; check the fresh screenshot.",
-                350L,
-                point
-            )
-        } else {
-            ActionResult(
-                true,
-                "Closed '${card.label}' from Recents.",
-                550L,
-                point
-            )
-        }
+        val ok = performGesture(PointerStroke(x.toFloat(), y.toFloat(), x.toFloat(), size.y * 0.08f, 320))
+        if (!ok) return stop("Dismissal gesture failed.")
+        delay(550)
+        cards = settledCards()
+        if (cards.isEmpty() || !isRecentsVisible()) return stop("Dismissal attempted. Recents unavailable for verification.")
+        if (visibleTarget()) return stop("The requested card remains visible.")
+        return ActionResult(true, "Dismissed '${card.label}' from Recents. Its card is no longer visible.", 150L)
     }
 
     private fun clickableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -1097,10 +1062,10 @@ class GlidewishAccessibilityService : AccessibilityService() {
             } else {
                 ActionResult(false, "Taking a screenshot needs Android 9 or newer.", 150L)
             }
-            "MEDIA_PLAY_PAUSE" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            "MEDIA_PLAY_PAUSE" -> if (Build.VERSION.SDK_INT >= 36) {
                 global(AccessibilityService.GLOBAL_ACTION_MEDIA_PLAY_PAUSE, "Toggled media play/pause")
             } else {
-                ActionResult(false, "Media play/pause needs Android 12 or newer.", 150L)
+                ActionResult(false, "System media play/pause needs Android 16 or newer.", 150L)
             }
             "ENTER" -> pressEnter()
             else -> ActionResult(
@@ -1204,7 +1169,16 @@ class GlidewishAccessibilityService : AccessibilityService() {
         else ActionResult(false, "System refused the action \"$successMessage\".", 150L)
     }
 
+    internal fun chatScreen(): ChatScreen? {
+        val root = rootInActiveWindow ?: return null
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        collectNodes(root, nodes, 0)
+        return ChatScreen(root, nodes)
+    }
+
     private fun pressEnter(): ActionResult {
+        if (chatScreen()?.canEnter != true) return ActionResult(false,
+            "Enter blocked. Inspect the composer and use tap_text on the visible Send button after confirmation.", 0L)
         val root = rootInActiveWindow
             ?: return ActionResult(false, "Could not read the active window", 200L)
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
@@ -1336,18 +1310,19 @@ class GlidewishAccessibilityService : AccessibilityService() {
                     window.root
                 } catch (_: Exception) {
                     null
-                } ?: continue
+                } ?: if (window.isActive || window.isFocused ||
+                    window.type == AccessibilityWindowInfo.TYPE_APPLICATION) return true else continue
                 val pkg = root.packageName?.toString().orEmpty()
                 if (pkg == packageName) continue
                 roots.add(root)
             }
         } catch (_: Exception) {
+            return true
         }
         if (roots.isEmpty()) {
             val fallback = rootInActiveWindow ?: return true
             roots.add(fallback)
         }
-        if (roots.isEmpty()) return true
         for (root in roots) {
             if (isSensitiveRoot(root)) return true
         }
@@ -1476,15 +1451,16 @@ class GlidewishAccessibilityService : AccessibilityService() {
                 val flags = mutableListOf<String>()
                 if (node.isEditable) flags.add("editable")
                 if (node.isClickable) flags.add("clickable")
+                if (node.isLongClickable) flags.add("long-clickable")
                 if (node.isScrollable) flags.add("scrollable")
                 if (node.isFocused) flags.add("focused")
                 if (node.isChecked) flags.add("checked")
                 if (node.isSelected) flags.add("selected")
-                val interactive = node.isClickable || node.isEditable || node.isScrollable || hasClickableAncestor(node)
+                val interactive = node.isLongClickable || node.isClickable || node.isEditable || node.isScrollable || hasClickableAncestor(node)
                 if (label.isBlank() && flags.isEmpty() && state.isEmpty() && !node.isClickable && !node.isScrollable) continue
                 val role = node.className?.toString()?.substringAfterLast('.') ?: "Node"
                 var coords = ""
-                if (interactive) {
+                if (interactive || label.isNotBlank()) {
                     val bounds = Rect()
                     node.getBoundsInScreen(bounds)
                     if (bounds.width() > 0 && bounds.height() > 0) {
@@ -1646,7 +1622,9 @@ class GlidewishAccessibilityService : AccessibilityService() {
             } else {
                 ""
             }
-            if (text.isEmpty() && desc.isEmpty() && state.isEmpty()) continue
+            if (text.isEmpty() && desc.isEmpty() && state.isEmpty() && !node.isSelected && !node.isChecked) continue
+            val rect = Rect().also(node::getBoundsInScreen)
+            builder.append(rect.flattenToString())
             builder.append('|').append(text.take(60)).append('~').append(desc.take(60))
                 .append('~').append(state.take(40))
                 .append(if (node.isChecked) "*" else "").append(if (node.isSelected) "^" else "")

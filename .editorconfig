@@ -1,0 +1,16 @@
+root = true
+
+[*]
+charset = utf-8
+insert_final_newline = true
+
+[*.{kt,kts,py,xml}]
+indent_style = space
+indent_size = 4
+trim_trailing_whitespace = true
+
+[android/gradlew]
+end_of_line = lf
+
+[*.{bat,cmd}]
+end_of_line = crlf
