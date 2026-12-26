@@ -1378,22 +1378,80 @@ class GlidewishAccessibilityService : AccessibilityService() {
             val masks = mutableListOf<Rect>()
             val owners = mutableListOf<Pair<Int, String>>()
             val browsing = AppSettings.allowPrivateBrowsing(this)
-            for (window in windows) {
-                if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+            val allWindows = try {
+                windows
+            } catch (_: Exception) {
+                emptyList()
+            }
+            var sawOwn = false
+            for (window in allWindows) {
+                val type = try {
+                    window.type
+                } catch (_: Exception) {
+                    -1
+                }
+                val windowBounds = Rect()
+                try {
+                    window.getBoundsInScreen(windowBounds)
+                } catch (_: Exception) {
+                }
+                if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
                     // Keyboard suggestions may contain copied codes and personal text.
-                    val keyboard = Rect().also(window::getBoundsInScreen)
-                    if (keyboard.isEmpty) return hidden
-                    masks.add(keyboard)
+                    if (!windowBounds.isEmpty) masks.add(windowBounds)
                     continue
                 }
-                val root = window.root ?: if (window.isActive || window.isFocused ||
-                    window.type == AccessibilityWindowInfo.TYPE_APPLICATION) return hidden else continue
-                val pkg = root.packageName?.toString() ?: return hidden
-                if (pkg == packageName && window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
-                owners.add(root.windowId to pkg)
-                if (pkg == packageName || !inspectRoot(root, browsing, masks)) return hidden
+                val active = try {
+                    window.isActive || window.isFocused
+                } catch (_: Exception) {
+                    false
+                }
+                var root = try {
+                    window.root
+                } catch (_: Exception) {
+                    null
+                }
+                if (root == null && active) {
+                    // Window transitions can momentarily yield a null root. Try the active
+                    // root once more before failing closed.
+                    root = try {
+                        rootInActiveWindow
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                if (root == null) {
+                    // Inactive system windows (wallpaper, status bar helpers, hidden panes)
+                    // often have no readable root. Only the active app window must be
+                    // readable; otherwise fail closed.
+                    if (active && !windowBounds.isEmpty) return hidden
+                    continue
+                }
+                val pkg = try {
+                    root.packageName?.toString()
+                } catch (_: Exception) {
+                    null
+                }
+                if (pkg.isNullOrEmpty()) {
+                    if (active && !windowBounds.isEmpty) return hidden
+                    continue
+                }
+                if (pkg == packageName) {
+                    sawOwn = true
+                    if (type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                }
+                val id = try {
+                    root.windowId
+                } catch (_: Exception) {
+                    try {
+                        window.id
+                    } catch (_: Exception) {
+                        0
+                    }
+                }
+                owners.add(id to pkg)
+                if (pkg != packageName && !inspectRoot(root, browsing, masks)) return hidden
             }
-            if (owners.isEmpty()) hidden else ScreenPrivacy(false, masks, owners)
+            if (owners.isEmpty() && !sawOwn) hidden else ScreenPrivacy(false, masks, owners)
         } catch (_: Exception) {
             hidden
         }

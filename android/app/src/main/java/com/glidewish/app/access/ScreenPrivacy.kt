@@ -17,7 +17,7 @@ internal fun Node.privateField(): Boolean {
     if (!isEditable && !className.toString().contains("EditText")) return false
     val hints = listOfNotNull(hintText, contentDescription, viewIdResourceName, text)
         .joinToString(" ").replace('_', ' ')
-    return PrivacyRules.hidden(hints, true) || Regex("""(?i)\b(pin|verification|verify|code|pass word)\b""").containsMatchIn(hints)
+    return PrivacyRules.secretField(hints)
 }
 
 private fun Node.content() = listOfNotNull(text, contentDescription, hintText,
@@ -29,6 +29,24 @@ private fun Node.card(): Boolean {
         id in setOf("expandableNotificationRow", "expandable_notification_row", "notification_row",
             "notification_card", "heads_up_notification", "notification_main_column",
             "notification_content", "notification_content_container", "status_bar_latest_event_content")
+}
+
+private fun Node.notificationLabel(): Boolean {
+    val id = viewIdResourceName.orEmpty()
+    return id.contains("notification", true) ||
+        id.substringAfterLast('/') in setOf("title", "text", "big_text", "app_name_text", "message_text")
+}
+
+private fun Node.mask(masks: MutableList<Rect>, pad: Int = 12) {
+    val bounds = Rect()
+    try {
+        getBoundsInScreen(bounds)
+    } catch (_: Exception) {
+        return
+    }
+    if (bounds.isEmpty) return
+    bounds.inset(-pad, -pad)
+    masks.add(bounds)
 }
 
 // Inspect cards locally. Never pass the original node tree of a private card to tool serializers.
@@ -46,33 +64,53 @@ internal fun Node.privateCard(): Boolean {
     return !read(this, 0) || content.isBlank() || PrivacyRules.privateNotice(content.toString())
 }
 
+// Trees from big launchers / Compose screens can easily exceed a few hundred nodes. Only
+// genuinely sensitive content should hide a screen; tree size alone must never do that.
+private const val MAX_INSPECT_NODES = 8000
+
 internal fun inspectRoot(root: Node, browsing: Boolean, masks: MutableList<Rect>): Boolean {
     val pkg = root.packageName?.toString() ?: return false
     if (PrivacyRules.protectedApp(pkg)) return false
     val system = pkg.contains("systemui", true)
+    val browser = PrivacyRules.browserApp(pkg)
+    val stack = ArrayDeque<Pair<Node, Int>>()
+    stack.add(root to 0)
     var count = 0
-    fun inspect(n: Node, depth: Int): Boolean {
-        if (depth > 48 || ++count > 1600) return false
-        if (n.isVisibleToUser && n.privateCard()) {
-            val bounds = Rect().also(n::getBoundsInScreen)
-            if (bounds.isEmpty) return false
-            bounds.inset(-12, -12)
-            masks.add(bounds)
-            return true
+    while (stack.isNotEmpty()) {
+        val (n, depth) = stack.removeLast()
+        if (++count > MAX_INSPECT_NODES) break
+        val visible = try {
+            n.isVisibleToUser
+        } catch (_: Exception) {
+            false
         }
-        if (n.isVisibleToUser) {
-            val label = n.content()
-            if (n.privateField() || PrivacyRules.hidden(label, browsing)) return false
-            if (system && PrivacyRules.privateNotice(label) &&
-                (n.viewIdResourceName.orEmpty().contains("notification", true) ||
-                    n.viewIdResourceName.orEmpty().substringAfterLast('/') in
-                    setOf("title", "text", "big_text", "app_name_text", "message_text"))) return false
+        if (!visible) continue
+        // A sensitive notification card is covered individually; the rest of the shade
+        // (quick settings, other notifications) stays usable.
+        if (n.privateCard()) {
+            n.mask(masks)
+            continue
         }
-        for (i in 0 until n.childCount) {
-            val child = n.getChild(i) ?: return false
-            if (!inspect(child, depth + 1)) return false
+        if (n.privateField()) return false
+        val label = n.content()
+        if (label.isNotBlank()) {
+            if (PrivacyRules.screenSensitive(label)) return false
+            if (!browsing && browser && PrivacyRules.privateBrowsingLabel(label, n.viewIdResourceName.orEmpty())) return false
+            if (system && PrivacyRules.privateNotice(label) && n.notificationLabel()) {
+                n.mask(masks, 8)
+                continue
+            }
         }
-        return true
+        if (depth < 250) {
+            for (i in 0 until n.childCount) {
+                val child = try {
+                    n.getChild(i)
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                stack.add(child to depth + 1)
+            }
+        }
     }
-    return inspect(root, 0)
+    return true
 }

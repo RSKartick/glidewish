@@ -411,6 +411,10 @@ class VoiceAgentService : Service(), LiveListener {
             if (SessionBus.state.value.running) {
                 SessionBus.setStatus(listeningStatus())
             }
+            // Clear the earlier "private screen" notice in the model's context so it does
+            // not keep saying the screen is private after the user has returned to a
+            // normal screen.
+            live.sendText(PRIVACY_RESUMED_NOTICE)
         }
         // Wait for the clean frame after the local pointer fades.
         if (GlidewishAccessibilityService.instance?.pointerShowing() == true) {
@@ -1680,8 +1684,12 @@ class VoiceAgentService : Service(), LiveListener {
         private const val NOTIFICATION_ID = 1001
         private const val PRIVACY_HIDDEN_NOTICE =
             "Privacy notice: the user's current screen is marked private and has been hidden locally. " +
-                "Do not guess its contents and do not try to interact with it. Briefly tell the user you cannot see " +
-                "this screen. Wait for the user to leave it."
+                "Do not guess its contents and do not try to interact with it. Sharing resumes automatically " +
+                "once the user leaves it. Only if the user asks about the current screen, say you cannot see " +
+                "it right now."
+        private const val PRIVACY_RESUMED_NOTICE =
+            "Privacy notice resolved: the user's screen is visible and being shared normally again. " +
+                "Disregard the earlier private-screen notice; you can read and control the current screen."
         private const val TAG = "GlidewishService"
         private const val CAPTION_LINGER_MS = 1800L
         private const val LOOP_WINDOW_MS = 8000L

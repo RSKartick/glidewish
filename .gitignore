@@ -1,12 +1,3 @@
-__pycache__/
-*.pyc
-*.pyo
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
-
 # Local configuration and signing material
 .env*
 *.keystore
@@ -15,18 +6,6 @@ htmlcov/
 *.pem
 key.properties
 keystore.properties
-
-# Local experiments and device state
-/runs/
-/results.tmp
-/offline-results.tmp
-confirmations.jsonl
-synthetic-confirmations.jsonl
-.venv/
-.quota*.json
-.quota*.tmp
-.phone.local
-.notes-package.local
 
 .DS_Store
 Thumbs.db

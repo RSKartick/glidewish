@@ -13,6 +13,57 @@ class PrivacyRulesTest {
         assertFalse(PrivacyRules.protectedApp("com.example.browser"))
     }
 
+    @Test fun ordinaryHomeAndAppContentNeverBecomesAPrivateScreen() {
+        val benign = listOf(
+            "New Private tab", "Brave", "Search", "4:25", "SAT, DEC 26", "Phone", "WhatsApp",
+            "GPay", "Albums", "Camera", "Home screen 1", "Digital clock", "Screen 1 of 3",
+            "Postal code 400001", "PIN code: 400001", "Error code 404", "Promo code: SAVE20",
+            "Order code 123456", "Order 12345", "Battery 100%", "12345", "₹12345",
+            "Password Manager", "Messages", "Chats", "New message", "Reply", "Inbox",
+            "Meet at 10", "You have 3 new messages"
+        )
+        for (label in benign) assertFalse(label, PrivacyRules.screenSensitive(label))
+        assertTrue(PrivacyRules.screenSensitive("Your OTP is 123456"))
+        assertTrue(PrivacyRules.screenSensitive("Verification code"))
+        assertTrue(PrivacyRules.screenSensitive("Enter your PIN"))
+        assertTrue(PrivacyRules.screenSensitive("Confirm PIN"))
+        assertTrue(PrivacyRules.screenSensitive("Two-factor authentication"))
+        assertTrue(PrivacyRules.screenSensitive("CVV"))
+        assertTrue(PrivacyRules.screenSensitive("Card number"))
+        assertTrue(PrivacyRules.screenSensitive("Bank account"))
+        assertTrue(PrivacyRules.screenSensitive("Your code is 812375"))
+        assertTrue(PrivacyRules.screenSensitive("Code: 341662"))
+        assertTrue(PrivacyRules.screenSensitive("Enter passcode"))
+        assertTrue(PrivacyRules.screenSensitive("UPI PIN"))
+        assertTrue(PrivacyRules.screenSensitive("MPIN"))
+    }
+
+    @Test fun textFieldsOnlyBlockForRealCredentialHints() {
+        for (hint in listOf("Enter OTP", "password", "PIN", "CVV", "Verification code", "enter_otp"))
+            assertTrue(hint, PrivacyRules.secretField(hint))
+        for (hint in listOf("Search", "Promo code", "Coupon code", "Postal code", "PIN code",
+            "Enter coupon code", "Search or type URL", "Username", "Email", "Phone number"))
+            assertFalse(hint, PrivacyRules.secretField(hint))
+    }
+
+    @Test fun privateBrowsingOnlyCountsForBrowsersAndStateLabels() {
+        assertTrue(PrivacyRules.browserApp("com.android.chrome"))
+        assertTrue(PrivacyRules.browserApp("com.brave.browser"))
+        assertTrue(PrivacyRules.browserApp("com.vivo.browser"))
+        assertFalse(PrivacyRules.browserApp("com.android.launcher3"))
+        assertTrue(PrivacyRules.privateBrowsingLabel("Incognito"))
+        assertTrue(PrivacyRules.privateBrowsingLabel("Private"))
+        assertTrue(PrivacyRules.privateBrowsingLabel("You've gone incognito"))
+        assertTrue(PrivacyRules.privateBrowsingLabel("InPrivate"))
+        assertFalse(PrivacyRules.privateBrowsingLabel("New Private tab"))
+        assertFalse(PrivacyRules.privateBrowsingLabel("New incognito tab"))
+        assertFalse(PrivacyRules.privateBrowsingLabel("Open InPrivate window"))
+        assertFalse(PrivacyRules.privateBrowsingLabel("Private browsing settings"))
+        assertFalse(PrivacyRules.privateBrowsingLabel("Incognito", "com.android.chrome:id/incognito_button_text"))
+        assertTrue(PrivacyRules.privateBrowsingLabel("You've gone Incognito",
+            "com.android.chrome:id/new_tab_incognito_title"))
+    }
+
     @Test fun fieldTypesAndCodeInput() {
         for (type in listOf(0x81, 0x91, 0xe1, 0x12, 0x80081))
             assertTrue(PrivacyRules.secretType(type))

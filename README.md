@@ -1,22 +1,24 @@
 # Glidewish
 
-Glidewish is an Android voice assistant built with Kotlin and Jetpack Compose. It connects to Gemini 4 Live, shares screen frames through MediaProjection and performs actions through Android Accessibility. Once installed, it runs without a computer or ADB.
+Glidewish is a standalone Android voice assistant built with Kotlin and Jetpack Compose. It connects to Gemini 4 Live, sees the phone screen through MediaProjection, listens and speaks through the phone's audio, and operates apps through Android Accessibility. Once installed, it runs entirely on the phone: no computer, ADB, Shizuku or root is needed at runtime.
+
+Glidewish targets standard Android APIs and is OEM-neutral. It does not depend on Vivo, Funtouch, iQOO or any other manufacturer's features.
 
 ## Start here
 
-- [Build and run the Android app](android/README.md) covers setup, permissions, privacy and troubleshooting.
-- [Android source](android/app/src/main) and [unit tests](android/app/src/test) belong to the active Gradle module, `:app`.
-- [Phase 0 setup and benchmark guide](docs/phase-0/README.md) covers the earlier Python experiment, including `Glidewish.cmd`. The Python scripts and benchmark resume files remain in the repository root.
+- [Build, install and use the Android app](android/README.md) covers setup, permissions, features, privacy and troubleshooting.
+- [Android source](android/app/src/main/java/com/glidewish/app) and [unit tests](android/app/src/test) belong to the active Gradle module, `:app`.
 
 ## Local checks
 
-Run these commands in PowerShell from the repository root with the Android SDK, JDK and Python environment configured.
+Run these commands from the repository root in PowerShell with `JAVA_HOME` (JDK 17) and `ANDROID_HOME` set. Neither a phone nor a Gemini API key is needed.
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests
 .\android\gradlew.bat -p android :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
 ```
 
-On macOS or Linux use `python -m unittest discover -s tests` in your virtual environment and `sh android/gradlew -p android :app:testDebugUnitTest :app:assembleDebug :app:lintDebug`. Add `--offline` to Gradle when dependencies are already cached. These checks require neither a phone nor a Gemini key.
+On macOS or Linux use `sh android/gradlew -p android :app:testDebugUnitTest :app:assembleDebug :app:lintDebug`. Add `--offline` when Gradle dependencies are already cached.
 
-Keep API keys, signing material, device identifiers and local confirmation logs out of Git. Review changes to `results.csv` and `offline-results.csv` before committing because the benchmark updates these tracked files in place.
+The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`.
+
+Keep API keys, signing material and device identifiers out of Git. The API key is entered on the phone and stored with Android Keystore; it is never part of the repository.
