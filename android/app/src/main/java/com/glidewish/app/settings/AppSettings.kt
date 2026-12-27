@@ -2,14 +2,15 @@ package com.glidewish.app.settings
 
 import androidx.core.content.edit
 import android.content.Context
+import com.glidewish.app.agent.ChatConfirmation
 
 object AppSettings {
     private const val PREFS = "glidewish_settings"
     private const val KEY_ALLOW_PRIVATE_BROWSING = "allow_private_browsing"
-    private const val KEY_CONFIRM_RISKY_ACTIONS = "confirm_risky_actions"
     private const val KEY_SHOW_POINTER = "show_pointer"
     private const val KEY_SHOW_CAPTIONS = "show_captions"
     private const val KEY_SPEAK_REPLIES = "speak_replies"
+    private const val KEY_CONFIRM_CHAT = "confirm_chat_actions"
     private const val KEY_BLOCKED_APPS = "blocked_apps"
     private const val KEY_IDLE_TIMEOUT_MINUTES = "idle_timeout_minutes"
 
@@ -37,18 +38,17 @@ object AppSettings {
         prefs(context).edit { putBoolean(KEY_SPEAK_REPLIES, value) }
     }
 
+    fun confirmChat(context: Context) = prefs(context).getBoolean(KEY_CONFIRM_CHAT, ChatConfirmation.DEFAULT)
+
+    fun setConfirmChat(context: Context, value: Boolean) {
+        prefs(context).edit { putBoolean(KEY_CONFIRM_CHAT, value) }
+    }
+
     fun allowPrivateBrowsing(context: Context): Boolean =
         prefs(context).getBoolean(KEY_ALLOW_PRIVATE_BROWSING, false)
 
     fun setAllowPrivateBrowsing(context: Context, value: Boolean) {
         prefs(context).edit { putBoolean(KEY_ALLOW_PRIVATE_BROWSING, value) }
-    }
-
-    fun confirmRiskyActions(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_CONFIRM_RISKY_ACTIONS, true)
-
-    fun setConfirmRiskyActions(context: Context, value: Boolean) {
-        prefs(context).edit { putBoolean(KEY_CONFIRM_RISKY_ACTIONS, value) }
     }
 
     /** Package names the user marked as private; always hidden and never opened by tools. */

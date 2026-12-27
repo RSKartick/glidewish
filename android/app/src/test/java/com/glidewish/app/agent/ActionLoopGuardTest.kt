@@ -5,6 +5,14 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ActionLoopGuardTest {
+    @Test fun newWindowCanUseSamePointButDoesNotResetTheOldGuard() {
+        val guard = ActionLoopGuard()
+        val point = mapOf("x" to 900, "y" to 800)
+        guard.record("tap", point, 100L, window = 3)
+        assertNull(guard.blockReason("tap", point, 400L, window = 4))
+        assertNotNull(guard.blockReason("tap", point, 500L, window = 3))
+        assertNotNull(guard.blockReason("tap", point, 600L))
+    }
     @Test
     fun sameTapTextIsBlockedWithinWindow() {
         val guard = ActionLoopGuard(windowMs = 8000L)

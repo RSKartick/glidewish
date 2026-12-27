@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.View
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
@@ -32,6 +33,8 @@ import com.glidewish.app.agent.LastHomeApp
 import com.glidewish.app.overlay.PointerOverlay
 import com.glidewish.app.overlay.PointerStroke
 import com.glidewish.app.agent.ActionResult
+import com.glidewish.app.agent.OutcomeChecks
+import com.glidewish.app.agent.ChatChecks
 import com.glidewish.app.util.Coordinates
 import com.glidewish.app.agent.PolicyRules
 import com.glidewish.app.agent.RiskyActions
@@ -51,9 +54,10 @@ internal data class ResolvedTarget(
     val tapX: Int,
     val tapY: Int,
     val clickable: AccessibilityNodeInfo?,
-    val clickAreaFraction: Float,
     val ambiguous: Boolean = false,
     val partialRisky: Boolean = false,
+    /** True when the resolved control is compact enough to activate with ACTION_CLICK. */
+    val useClickAction: Boolean = false,
 )
 
 internal data class ToggleInfo(
@@ -64,6 +68,7 @@ internal data class ToggleInfo(
 )
 
 internal data class FieldState(
+    val node: AccessibilityNodeInfo,
     val packageName: String,
     val hint: String,
     val isAddressBar: Boolean,
@@ -147,6 +152,70 @@ class GlidewishAccessibilityService : AccessibilityService() {
         return accepted
     }
 
+    internal suspend fun holdChatMessage(node: AccessibilityNodeInfo): Boolean {
+        if (!node.refresh() || !node.isVisibleToUser || !node.isEnabled || !node.isLongClickable ||
+            node.privateField() || node.windowId != rootInActiveWindow?.windowId) return false
+        if (node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_LONG_CLICK }) {
+            return clickNode(node, hold = true)
+        }
+        // Some custom rows support touch long-press without advertising an accessibility action.
+        val bounds = Rect().also(node::getBoundsInScreen)
+        if (bounds.isEmpty || rootAt(bounds.centerX(), bounds.centerY())?.windowId != node.windowId) return false
+        return performGesture(PointerStroke(bounds.exactCenterX(), bounds.exactCenterY(), duration = 650L))
+    }
+
+    internal suspend fun swipeSignalReply(text: String, order: String, row: AccessibilityNodeInfo): Boolean {
+        if (chatScreen()?.signalMessage(text, order)?.second != row || !row.refresh() ||
+            !row.isVisibleToUser || row.windowId != rootInActiveWindow?.windowId) return false
+        val bounds = Rect().also(row::getBoundsInScreen)
+        val density = resources.displayMetrics.density
+        val edge = (24 * density).toInt()
+        val distance = (104 * density).toInt()
+        val screen = realSize()
+        if (bounds.isEmpty || !bounds.intersect(edge, 0, screen.x - edge, screen.y) ||
+            bounds.width() <= distance) return false
+        val direction = if (resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL) -1 else 1
+        val start = bounds.centerX() - direction * distance / 2
+        val end = start + direction * distance
+        val y = bounds.centerY()
+        if (rootAt(start, y)?.windowId != row.windowId || rootAt(end, y)?.windowId != row.windowId) return false
+        return performGesture(PointerStroke(start.toFloat(), y.toFloat(), end.toFloat(), y.toFloat(), duration = 240L))
+    }
+
+    /** Pick exactly one input method. Never follow a rejected or uncertain click with another tap. */
+    internal suspend fun activateButton(node: AccessibilityNodeInfo, label: String): Boolean {
+        val refreshed = node.refresh()
+        val rootId = rootInActiveWindow?.windowId ?: topAppRoot()?.windowId
+        if (!refreshed || !node.isVisibleToUser || !node.isEnabled || !node.isClickable ||
+            node.privateField() || rootId != node.windowId) return false
+        if (node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }) return clickNode(node)
+        val target = resolveTextTarget(label)
+        if (target == null || target.ambiguous || target.partialRisky || target.clickable != node ||
+            !ChatChecks.sameButton(label, target.matchedLabel) ||
+            rootAt(target.tapX, target.tapY)?.windowId != node.windowId ||
+            privacy().blocks(target.tapX.toFloat(), target.tapY.toFloat())) return false
+        return performGesture(PointerStroke(target.tapX.toFloat(), target.tapY.toFloat()))
+    }
+
+    /** A contextual chat action can be touchable while rejecting ACTION_CLICK. */
+    internal suspend fun activateDeleteControl(node: AccessibilityNodeInfo, label: String): Boolean {
+        val current = chatScreen()?.takeIf { it.whatsapp && it.window == node.windowId } ?: return false
+        if (current.button(label) != node || !node.refresh() || !node.isVisibleToUser ||
+            !node.isEnabled || !node.isClickable || node.privateField()) return false
+        val bounds = Rect().also(node::getBoundsInScreen)
+        if (bounds.isEmpty) return false
+        val x = bounds.centerX()
+        val y = bounds.centerY()
+        if (rootAt(x, y)?.windowId != node.windowId || privacy().blocks(x.toFloat(), y.toFloat())) return false
+        val point = normalizedPoint(x, y)
+        val hit = resolvePointTarget(point.first, point.second, adjust = false)
+        // Choose the input method before sending anything. Never issue a second tap.
+        if (hit?.clickable == node && !hit.ambiguous) {
+            return performGesture(PointerStroke(x.toFloat(), y.toFloat()))
+        }
+        return node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK } && clickNode(node)
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -173,7 +242,8 @@ class GlidewishAccessibilityService : AccessibilityService() {
     private fun realSize(): Point {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.currentWindowMetrics.bounds
+            // Match ScreenCapture, which sizes the virtual display from maximumWindowMetrics.
+            val bounds = wm.maximumWindowMetrics.bounds
             Point(bounds.width(), bounds.height())
         } else {
             val point = Point()
@@ -232,30 +302,21 @@ class GlidewishAccessibilityService : AccessibilityService() {
             else ActionResult(false, "Pointer unavailable or disabled. Explain the location verbally.", 0L)
     }
 
-    suspend fun tapNormalized(nx: Float, ny: Float): ActionResult {
-        val size = realSize()
-        val x = Coordinates.toPx(nx, size.x)
-        val y = Coordinates.toPx(ny, size.y)
-        val ok = performGesture(PointerStroke(x.toFloat(), y.toFloat(), duration = 60L))
-        return if (ok) ActionResult(true, "Tapped ($x, $y)", 420L, nx to ny)
-        else ActionResult(false, "Tap gesture was cancelled", 150L)
-    }
-
-    suspend fun longPressNormalized(nx: Float, ny: Float, durationMs: Long): ActionResult {
-        val size = realSize()
-        val x = Coordinates.toPx(nx, size.x)
-        val y = Coordinates.toPx(ny, size.y)
+    internal suspend fun longPressResolved(target: ResolvedTarget, durationMs: Long): ActionResult {
+        val x = target.tapX
+        val y = target.tapY
+        if (target.ambiguous) return ActionResult(false, "Ambiguous long press. Inspect controls.")
         val ok = performGesture(PointerStroke(x.toFloat(), y.toFloat(), duration = durationMs.coerceIn(300L, 2000L)))
-        return if (ok) ActionResult(true, "Long-pressed ($x, $y)", 420L, nx to ny)
+        return if (ok) ActionResult(true, "Long-pressed ($x, $y)", 420L, target.point)
         else ActionResult(false, "Long-press gesture was cancelled", 150L)
     }
 
-    suspend fun doubleTapNormalized(nx: Float, ny: Float): ActionResult {
-        val size = realSize()
-        val x = Coordinates.toPx(nx, size.x).toFloat()
-        val y = Coordinates.toPx(ny, size.y).toFloat()
+    internal suspend fun doubleTapResolved(target: ResolvedTarget): ActionResult {
+        if (target.ambiguous) return ActionResult(false, "Ambiguous double tap. Inspect controls.")
+        val x = target.tapX.toFloat()
+        val y = target.tapY.toFloat()
         val ok = performGesture(PointerStroke(x, y, duration = 50), PointerStroke(x, y, duration = 50, start = 150))
-        return if (ok) ActionResult(true, "Double-tapped ($x, $y)", 480L, nx to ny)
+        return if (ok) ActionResult(true, "Double-tapped ($x, $y)", 480L, target.point)
         else ActionResult(false, "Double-tap gesture was cancelled", 150L)
     }
 
@@ -288,6 +349,9 @@ class GlidewishAccessibilityService : AccessibilityService() {
         val y1 = Coordinates.toPx(ny1, size.y)
         val x2 = Coordinates.toPx(nx2, size.x)
         val y2 = Coordinates.toPx(ny2, size.y)
+        if (PolicyRules.swipeIsTap((x2 - x1).toFloat(), (y2 - y1).toFloat())) {
+            return ActionResult(false, "Swipe too short to distinguish from a tap. Inspect and use tap or tap_text.")
+        }
         val ok = performGesture(PointerStroke(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(),
             durationMs.coerceIn(100L, 2000L)))
         return if (ok) ActionResult(true, "Swiped ($x1,$y1) to ($x2,$y2)", 450L)
@@ -297,15 +361,28 @@ class GlidewishAccessibilityService : AccessibilityService() {
     /** Scroll one step in [direction] where direction is the finger swipe direction. */
     suspend fun scrollDirection(direction: String): ActionResult {
         val dir = direction.trim().uppercase(Locale.ROOT)
-        val coords = when (dir) {
-            "UP" -> floatArrayOf(500f, 720f, 500f, 280f)
-            "DOWN" -> floatArrayOf(500f, 280f, 500f, 720f)
-            "LEFT" -> floatArrayOf(800f, 500f, 200f, 500f)
-            "RIGHT" -> floatArrayOf(200f, 500f, 800f, 500f)
-            else -> return ActionResult(false, "Unknown scroll direction: $direction. Use UP, DOWN, LEFT or RIGHT.", 150L)
+        if (dir !in setOf("UP", "DOWN", "LEFT", "RIGHT")) {
+            return ActionResult(false, "Unknown scroll direction: $direction. Use UP, DOWN, LEFT or RIGHT.", 150L)
         }
-        val swipe = swipeNormalized(coords[0], coords[1], coords[2], coords[3], 260L)
-        return if (swipe.ok) ActionResult(true, "Swiped $dir", 420L) else swipe
+        val size = realSize()
+        val screen = Box(0, 0, size.x, size.y)
+        val imeTop = (size.y - imeTopInsetPx()).coerceAtLeast(0)
+        val boxes = scrollableNodes(dir == "LEFT" || dir == "RIGHT").mapNotNull { nodeBox(it)?.intersect(screen.copy(bottom = imeTop)) }
+        if (imeTop == 0) return ActionResult(false, "No room to scroll above the keyboard.")
+        val container = UiGeometry.pickScrollContainer(boxes, dir, screen)
+        val segment = UiGeometry.scrollSegment(
+            direction = dir,
+            screen = screen,
+            container = container,
+            imeTop = imeTop,
+            density = resources.displayMetrics.density,
+        ) ?: return ActionResult(false, "Could not find a safe area to scroll", 150L)
+        val ok = performGesture(PointerStroke(
+            segment.x1.toFloat(), segment.y1.toFloat(),
+            segment.x2.toFloat(), segment.y2.toFloat(),
+            segment.durationMs,
+        ))
+        return if (ok) ActionResult(true, "Swiped $dir", 420L) else ActionResult(false, "Swipe gesture was cancelled", 150L)
     }
 
     /**
@@ -369,36 +446,59 @@ class GlidewishAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Largest visible scrollable container in the top window, if any. */
-    private fun findScrollableNode(): AccessibilityNodeInfo? {
-        val root = topAppRoot() ?: return null
-        val nodes = mutableListOf<AccessibilityNodeInfo>()
-        collectNodes(root, nodes, 0)
-        var best: AccessibilityNodeInfo? = null
-        var bestArea = 0L
-        for (node in nodes) {
-            if (!node.isVisibleToUser || !node.isScrollable) continue
-            val bounds = Rect()
-            node.getBoundsInScreen(bounds)
-            val area = bounds.width().toLong() * bounds.height()
-            if (area > bestArea) {
-                bestArea = area
-                best = node
-            }
-        }
-        return best
+    private fun ancestors(node: AccessibilityNodeInfo?): Set<AccessibilityNodeInfo> =
+        generateSequence(node?.parent) { it.parent }.take(60).toSet()
+
+    private fun nodeBox(node: AccessibilityNodeInfo): Box? {
+        val bounds = Rect().also(node::getBoundsInScreen)
+        if (bounds.isEmpty) return null
+        return Box(bounds.left, bounds.top, bounds.right, bounds.bottom)
     }
 
-    fun hasScrollableContainer(): Boolean = findScrollableNode() != null
+    private fun scrollableNodes(horizontal: Boolean): List<AccessibilityNodeInfo> {
+        val root = rootInActiveWindow ?: topAppRoot() ?: return emptyList()
+        if (root.packageName?.toString() == packageName) return emptyList()
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        collectNodes(root, nodes, 0)
+        val candidates = nodes.filter { it.isVisibleToUser && it.isEnabled && it.isScrollable }
+        val horizontalIds = setOf(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id,
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id)
+        val verticalIds = setOf(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id,
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id)
+        val wanted = if (horizontal) horizontalIds else verticalIds
+        val other = if (horizontal) verticalIds else horizontalIds
+        // Prefer the axis Android advertises. Older/custom views expose only forward/back.
+        val explicit = candidates.filter { node -> node.actionList.any { it.id in wanted } }
+        return explicit.ifEmpty { candidates.filter { node -> node.actionList.none { it.id in other } } }
+    }
+
+    fun hasScrollableContainer(horizontal: Boolean): Boolean = scrollableNodes(horizontal).isNotEmpty()
 
     /**
      * Scroll a scrollable container through accessibility (no touch gesture, so it never
      * triggers pull-to-refresh or overscroll). Returns false if nothing could be scrolled.
      */
     fun accessibilityScroll(forward: Boolean, horizontal: Boolean): Boolean {
-        val node = findScrollableNode() ?: return false
-        val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-        else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        val size = realSize()
+        val screen = Box(0, 0, size.x, size.y)
+        val viewport = screen.copy(bottom = size.y - imeTopInsetPx())
+        val candidates = scrollableNodes(horizontal).mapNotNull { node ->
+            nodeBox(node)?.intersect(viewport)?.let { it to node }
+        }
+        val box = UiGeometry.pickScrollContainer(candidates.map { it.first },
+            if (horizontal) "LEFT" else "UP", screen) ?: return false
+        val node = candidates.first { it.first == box }.second
+        val directional = when {
+            horizontal && forward -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT
+            horizontal -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT
+            forward -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN
+            else -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP
+        }
+        val action = when {
+            node.actionList.any { it.id == directional.id } -> directional.id
+            forward -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            else -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        }
         return try {
             val bounds = Rect().also(node::getBoundsInScreen)
             val ok = node.performAction(action)
@@ -422,11 +522,11 @@ class GlidewishAccessibilityService : AccessibilityService() {
         val tapX: Int,
         val tapY: Int,
         val point: Pair<Float, Float>,
-        val clickAreaFraction: Float,
         val node: AccessibilityNodeInfo? = null,
         val rootPackage: String = "",
         val rootWindowId: Int = 0,
         val ambiguous: Boolean = false,
+        val useClick: Boolean = false,
     )
 
     /** Normalized point of the element tap_text would tap, or null when nothing matches. */
@@ -476,7 +576,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
      * ancestor's label and one level of labelled children (for icon buttons or container
      * buttons whose label sits on a child Text/Image). Never a model-supplied string.
      */
-    private fun collectTargetLabels(vararg starts: AccessibilityNodeInfo?): List<String> {
+    private fun collectTargetLabels(vararg starts: AccessibilityNodeInfo?, keypadKey: Boolean = false): List<String> {
         val labels = LinkedHashSet<String>()
         fun add(n: AccessibilityNodeInfo?) {
             if (n == null || n.isPassword) return
@@ -526,7 +626,9 @@ class GlidewishAccessibilityService : AccessibilityService() {
             var depth = 0
             while (parent != null && depth < 3) {
                 add(parent)
-                if (depth == 0) addDescendants(parent, 1)
+                // A keypad grid groups independent buttons. Don't attribute a sibling's
+                // Delete label to a digit. Keep the key's subtree and ancestor labels.
+                if (depth == 0 && !keypadKey) addDescendants(parent, 1)
                 parent = try {
                     parent.parent
                 } catch (_: Exception) {
@@ -543,13 +645,41 @@ class GlidewishAccessibilityService : AccessibilityService() {
         val wanted = query.trim()
         if (wanted.isEmpty()) return null
         val roots = allWindowRoots().map { it.second }.ifEmpty { listOfNotNull(topAppRoot()) }
+        val windowBoxes = HashMap<Int, Box>()
+        try {
+            for (w in windows) {
+                val rect = Rect().also(w::getBoundsInScreen)
+                if (rect.width() > 0 && rect.height() > 0) {
+                    windowBoxes[w.id] = Box(rect.left, rect.top, rect.right, rect.bottom)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        val covering = mutableListOf<Box>()
         for (root in roots) {
-            val target = findTextTargetInRoot(root, wanted) ?: continue
-            val labels = collectTargetLabels(target.node, target.clickable)
+            val target = findTextTargetInRoot(root, wanted)
+            if (target == null) {
+                val rootWindowId = try {
+                    root.windowId
+                } catch (_: Exception) {
+                    -1
+                }
+                // Use the overlay window's actual bounds, not its root node's (often
+                // full-screen) bounds, so status-bar/system windows do not hide app text.
+                (windowBoxes[rootWindowId] ?: nodeBox(root))?.let(covering::add)
+                continue
+            }
+            if (covering.any { it.contains(target.tapX, target.tapY) }) return null
+            val id = target.clickable?.viewIdResourceName
+            val independent = id != null && target.clickable == target.node &&
+                (id.substringAfterLast('/').startsWith("digit_") || id.endsWith("/clr")) &&
+                keypad()?.buttons?.values?.any { it.first == id } == true
+            val labels = collectTargetLabels(target.node, target.clickable, keypadKey = independent)
             // A fuzzy match onto a risky control (e.g. "sen" -> "Send") is what gets blocked.
             // Risky words in neighbouring/ancestor text only raise a confirmation prompt.
             val matchedRisky = RiskyActions.isRisky(target.label)
-            val exact = labels.any { PolicyRules.exactRiskyMatch(wanted, it) }
+            val exact = labels.any { PolicyRules.exactRiskyMatch(wanted, it) } ||
+                (isWhatsApp(root) && ChatChecks.sameButton(wanted, target.label))
             val bounds = Rect()
             try {
                 (target.node ?: target.clickable)?.getBoundsInScreen(bounds)
@@ -557,7 +687,8 @@ class GlidewishAccessibilityService : AccessibilityService() {
             }
             val key = listOf(
                 target.rootPackage, target.rootWindowId.toString(), bounds.flattenToString(),
-                target.label, labels.joinToString("|")
+                target.label, labels.joinToString("|"), target.clickable?.viewIdResourceName.orEmpty(),
+                target.clickable?.let(::nodeBox).toString(), target.point.toString(), target.ambiguous.toString()
             ).joinToString("~")
             return ResolvedTarget(
                 packageName = target.rootPackage,
@@ -569,87 +700,105 @@ class GlidewishAccessibilityService : AccessibilityService() {
                 tapX = target.tapX,
                 tapY = target.tapY,
                 clickable = target.clickable,
-                clickAreaFraction = target.clickAreaFraction,
                 ambiguous = target.ambiguous,
                 partialRisky = matchedRisky && !exact,
+                useClickAction = target.useClick,
             )
         }
         return null
     }
 
+    /** Bars outside the touch point must not substitute for the app beneath them. */
+    private fun rootAt(x: Int, y: Int): AccessibilityNodeInfo? {
+        val ordered = windows
+        if (ordered.isEmpty()) return rootInActiveWindow?.takeIf { nodeBox(it)?.contains(x, y) == true }
+        for (window in ordered) {
+            val bounds = Rect().also(window::getBoundsInScreen)
+            if (!bounds.contains(x, y)) continue
+            val root = window.root ?: return null
+            if (root.packageName?.toString() == packageName) continue
+            return root
+        }
+        return null
+    }
+
     /** Resolves the real control under a normalized screen point, for the tool security gate. */
-    internal fun resolvePointTarget(nx: Float, ny: Float, blockedApps: Set<String> = emptySet()): ResolvedTarget? {
+    internal fun resolvePointTarget(
+        nx: Float, ny: Float, blockedApps: Set<String> = emptySet(), adjust: Boolean = true
+    ): ResolvedTarget? {
+        if (nx !in 0f..1000f || ny !in 0f..1000f) return null
         val size = realSize()
         val x = Coordinates.toPx(nx, size.x)
         val y = Coordinates.toPx(ny, size.y)
-        val root = topAppRoot() ?: return null
+        val root = rootAt(x, y)
+        if (root == null) {
+            // Transient/system overlay without a readable root: still allow a raw tap on a
+            // normal app instead of failing every gesture while a window is animating.
+            val pkg = try {
+                topPackageName()
+            } catch (_: Exception) {
+                ""
+            }
+            return ResolvedTarget(
+                packageName = pkg, labels = emptyList(), matchedLabel = "",
+                detail = "screen position ($x, $y)", key = "raw~$pkg~$x~$y",
+                point = normalizedPoint(x, y), tapX = x, tapY = y, clickable = null,
+                ambiguous = false, useClickAction = false,
+            )
+        }
         val pkg = root.packageName?.toString().orEmpty()
         val nodes = mutableListOf<AccessibilityNodeInfo>()
         val truncated = BooleanArray(1)
         collectNodes(root, nodes, 0, truncated)
-        if (truncated[0]) {
-            // Tree too large to resolve reliably: keep labels empty so sensitive packages
-            // fall back to confirmation instead of trusting an incomplete label set.
-            return ResolvedTarget(
-                packageName = pkg,
-                labels = emptyList(),
-                matchedLabel = "",
-                detail = "screen position (${nx.toInt()}, ${ny.toInt()})",
-                key = "$pkg~truncated~${nx.toInt()}~${ny.toInt()}",
-                point = nx to ny,
-                tapX = x,
-                tapY = y,
-                clickable = null,
-                clickAreaFraction = 1f,
-            )
+        // A truncated tree still resolves what was collected; unresolved areas fall back to
+        // the raw point instead of blocking taps on large feeds or web pages.
+        val screen = Box(0, 0, size.x, size.y)
+        val visible = nodes.filter { it.isVisibleToUser }.mapNotNull { node ->
+            nodeBox(node)?.intersect(screen)?.let { node to it }
         }
-        var clickNode: AccessibilityNodeInfo? = null
-        var clickArea = Long.MAX_VALUE
-        var anyNode: AccessibilityNodeInfo? = null
-        var anyArea = Long.MAX_VALUE
-        val bounds = Rect()
-        for (n in nodes) {
-            if (!n.isVisibleToUser) continue
-            bounds.setEmpty()
-            try {
-                n.getBoundsInScreen(bounds)
-            } catch (_: Exception) {
-                continue
-            }
-            if (bounds.width() <= 0 || bounds.height() <= 0 || !bounds.contains(x, y)) continue
-            val area = bounds.width().toLong() * bounds.height()
-            val clickable = if (n.isClickable) n else clickableAncestor(n)
-            if (clickable != null && area < clickArea) {
-                clickArea = area
-                clickNode = n
-            }
-            if (area < anyArea) {
-                anyArea = area
-                anyNode = n
-            }
-        }
-        val node = clickNode ?: anyNode
-        val clickable = node?.let { if (it.isClickable) it else clickableAncestor(it) }
-        val labels = collectTargetLabels(node, clickable)
-        val targetBounds = Rect()
-        try {
-            (clickable ?: node)?.getBoundsInScreen(targetBounds)
-        } catch (_: Exception) {
-        }
-        val key = listOf(
-            pkg, targetBounds.flattenToString(), labels.joinToString("|")
-        ).joinToString("~")
+        val controls = visible.filter { it.first.isClickable || it.first.isLongClickable }
+        val hits = controls.filter { it.second.contains(x, y) }.sortedBy { it.second.area }
+        val under = visible.filter { it.second.contains(x, y) }.minByOrNull { it.second.area }?.first
+        val tolerance = 6f * resources.displayMetrics.density
+        // Never snap away from an existing control or an editable/labelled surface.
+        val allowNear = adjust && hits.isEmpty() && under?.isEditable != true &&
+            under?.text.isNullOrBlank() && under?.contentDescription.isNullOrBlank()
+        val nearby = if (allowNear) controls.filter { (n, box) ->
+            n.isClickable && n.isEnabled && UiGeometry.isCompactControl(box, screen) &&
+                box.distanceTo(x, y) <= tolerance
+        } else emptyList()
+        val nearest = UiGeometry.nearestCompactControl(x, y, nearby.map { it.second }, screen, tolerance)
+        val hit = hits.firstOrNull() ?: nearby.singleOrNull { it.second == nearest }
+        val control = hit?.first
+        val box = hit?.second
+        val compact = adjust && control != null && box != null && control.isEnabled &&
+            !control.isEditable && !control.isScrollable && !control.className.toString().contains("SeekBar") &&
+            UiGeometry.isCompactControl(box, screen)
+        val parents = if (control != null) ancestors(control) else emptySet()
+        val obstacles = if (compact) controls.filter { (other, b) ->
+            other != control && other !in parents && b.intersect(box) != null
+        }.map { it.second } else emptyList()
+        val point = if (compact) UiGeometry.tapPoint(box, screen, obstacles = obstacles) else x to y
+        val digit = if (control != null && control.text.isNullOrBlank() &&
+            control.contentDescription.isNullOrBlank() && control.hintText.isNullOrBlank() &&
+            control.viewIdResourceName?.substringAfterLast('/')?.startsWith("digit_") == true
+        ) arithmeticKeys(nodes)[control.viewIdResourceName] else null
+        val labels = collectTargetLabels(if (hits.isEmpty() && control != null) control else under, control,
+            keypadKey = digit != null && keypad()?.buttons?.get(digit)?.first == control?.viewIdResourceName)
+        val snapped = hits.isEmpty() && control != null
+        val ambiguous = point == null || (adjust && nearby.isNotEmpty() && hit == null) ||
+            (adjust && hits.any { it.first != control && it.first !in parents }) ||
+            control?.isEnabled == false || (snapped && (labels.isEmpty() || labels.any(RiskyActions::isRisky)))
+        val (tx, ty) = point ?: (x to y)
+        if ((tx != x || ty != y) && rootAt(tx, ty)?.windowId != root.windowId) return null
+        val node = control ?: under
+        val key = listOf(pkg, root.windowId, node?.viewIdResourceName, node?.className,
+            box ?: node?.let(::nodeBox), tx, ty, ambiguous, labels.joinToString("|")).joinToString("~")
         return ResolvedTarget(
-            packageName = pkg,
-            labels = labels,
-            matchedLabel = labels.firstOrNull().orEmpty(),
-            detail = "screen position (${nx.toInt()}, ${ny.toInt()})",
-            key = key,
-            point = normalizedPoint(x, y),
-            tapX = x,
-            tapY = y,
-            clickable = clickable,
-            clickAreaFraction = if (bounds.width() > 0 && bounds.height() > 0) 1f else 1f,
+            packageName = pkg, labels = labels, matchedLabel = digit ?: labels.firstOrNull().orEmpty(),
+            detail = "screen position ($tx, $ty)", key = key, point = normalizedPoint(tx, ty),
+            tapX = tx, tapY = ty, clickable = control, ambiguous = ambiguous,
+            useClickAction = compact && control?.isClickable == true && obstacles.isEmpty(),
         )
     }
 
@@ -689,7 +838,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
             )
         val isSearchField = isAddressBar || haystack.contains("search") || cls.contains("SearchAutoComplete", true)
         val shown = hint.ifEmpty { desc }.ifEmpty { id.substringAfterLast('/') }.ifEmpty { cls.substringAfterLast('.') }
-        return FieldState(pkg, shown, isAddressBar, isSearchField, text)
+        return FieldState(node, pkg, shown, isAddressBar, isSearchField, text)
     }
 
     /**
@@ -697,67 +846,31 @@ class GlidewishAccessibilityService : AccessibilityService() {
      * label/verdict and the tapped node are one and the same.
      */
     internal suspend fun tapResolved(target: ResolvedTarget): ActionResult {
+        if (target.ambiguous) return ActionResult(false, "Multiple or overlapping targets. Inspect the visible controls.")
         if (PrivacyRules.secretInput(target.matchedLabel)) return ActionResult(false, "Protected input")
         val clickable = target.clickable
-        if (clickable != null && clickable.isClickable && target.clickAreaFraction <= 0.35f) {
+        if (clickable != null && clickable.isClickable && target.useClickAction &&
+            clickable.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }) {
             val clicked = try {
                 clickNode(clickable)
             } catch (_: Exception) {
                 false
             }
-            if (clicked) {
-                return ActionResult(
-                    true,
-                    "Tapped '${target.matchedLabel}' at (${target.tapX}, ${target.tapY})",
-                    480L,
-                    target.point
-                )
-            }
-        }
-        val ok = performGesture(PointerStroke(target.tapX.toFloat(), target.tapY.toFloat()))
-        return if (ok) {
-            ActionResult(
+            if (!clicked) return ActionResult(false, "Control rejected the click. Inspect the screen before acting.")
+            return ActionResult(
                 true,
                 "Tapped '${target.matchedLabel}' at (${target.tapX}, ${target.tapY})",
                 480L,
                 target.point
             )
-        } else {
-            ActionResult(false, "Tap gesture was cancelled", 150L)
         }
-    }
-
-    suspend fun tapText(query: String): ActionResult {
-        val wanted = query.trim()
-        if (wanted.isEmpty()) return ActionResult(false, "No text to tap", 200L)
-        if (PrivacyRules.secretInput(wanted)) return ActionResult(false, "Protected input")
-        val target = findTextTarget(wanted)
-            ?: return ActionResult(false, "No visible element matched '$wanted'", 200L)
-        if (target.label.lowercase().let { it == "send" || it.startsWith("send message") || it.startsWith("delete") } &&
-            chatScreen()?.whatsapp == true) {
-            return ActionResult(false, "Use the exact chat button label. No fuzzy matches.", 0L)
-        }
-        val clickable = target.clickable
-        if (clickable != null && clickable.isClickable && target.clickAreaFraction <= 0.35f) {
-            val clicked = try {
-                clickNode(clickable)
-            } catch (_: Exception) {
-                false
-            }
-            if (clicked) {
-                return ActionResult(
-                    true,
-                    "Tapped '${target.label}' at (${target.tapX}, ${target.tapY})",
-                    480L,
-                    target.point
-                )
-            }
-        }
+        if (clickable != null && rootAt(target.tapX, target.tapY)?.windowId != clickable.windowId)
+            return ActionResult(false, "Target covered or window changed. Inspect the screen.", 0L)
         val ok = performGesture(PointerStroke(target.tapX.toFloat(), target.tapY.toFloat()))
         return if (ok) {
             ActionResult(
                 true,
-                "Tapped '${target.label}' at (${target.tapX}, ${target.tapY})",
+                "Tapped '${target.matchedLabel}' at (${target.tapX}, ${target.tapY})",
                 480L,
                 target.point
             )
@@ -779,38 +892,117 @@ class GlidewishAccessibilityService : AccessibilityService() {
         return null
     }
 
+    private fun arithmeticKeys(nodes: List<AccessibilityNodeInfo>): Map<String, String> {
+        if (nodes.any { it.isVisibleToUser && it.isPassword }) return emptyMap()
+        return ArithmeticKeys.detect(nodes.mapNotNull {
+            if (it.isVisibleToUser && it.isClickable && it.isEnabled && !it.isEditable)
+                it.viewIdResourceName else null
+        })
+    }
+
+    internal data class Keypad(val owner: String, val window: Int, val formula: String,
+        val result: String, val buttons: Map<String, Pair<String, String>>)
+
+    internal fun keypad(): Keypad? = readKeypad()?.first
+
+    private fun readKeypad(): Pair<Keypad, AccessibilityNodeInfo>? {
+        // Window ordering can put a status bar above the active application.
+        val root = rootInActiveWindow ?: return null
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        val truncated = BooleanArray(1)
+        collectNodes(root, nodes, 0, truncated)
+        if (truncated[0]) return null
+        val keys = arithmeticKeys(nodes)
+        if (keys.isEmpty()) return null
+        val safety = privacy()
+        if (safety.blocked) return null
+        val visible = nodes.filter { it.isVisibleToUser && !it.isPassword && !nodeMasked(it, safety.masks) }
+        fun field(id: String) = visible.singleOrNull { it.viewIdResourceName?.substringAfterLast('/') == id }
+            ?.let { it.text?.toString().orEmpty().filterNot(Char::isWhitespace).replace('−', '-') }
+        val buttons = mutableMapOf<String, Pair<String, String>>()
+        for (node in visible) {
+            if (!node.isClickable || !node.isEnabled || node.isEditable) continue
+            val id = node.viewIdResourceName ?: continue
+            val symbol = keys[id] ?: when (id.substringAfterLast('/')) {
+                "op_sub" -> "-"
+                "op_mul" -> "×"
+                "clr" -> "clear"
+                else -> continue
+            }
+            val label = node.text?.toString()?.trim().orEmpty()
+                .ifEmpty { node.contentDescription?.toString()?.trim().orEmpty() }.ifEmpty { symbol }
+            if (symbol == "clear" && label.lowercase() !in setOf("clear", "ac", "all clear")) continue
+            if (buttons.put(symbol, id to label) != null) return null
+        }
+        val formula = visible.singleOrNull { it.viewIdResourceName?.endsWith("/formula") == true } ?: return null
+        return Keypad(root.packageName?.toString() ?: return null, root.windowId,
+            field("formula") ?: return null, field("result").orEmpty(), buttons) to formula
+    }
+
+    internal fun enterOperand(expected: Keypad, digits: String): ActionResult {
+        val denied = ActionResult(false, "Calculator input unavailable or changed.", 0L)
+        if (!digits.matches(Regex("[0-9]{1,3}")) || PrivacyRules.secretInput(digits)) return denied
+        val (pad, field) = readKeypad() ?: return denied
+        if (pad != expected || field.packageName != pad.owner || field.windowId != pad.window ||
+            !field.isEnabled || field.privateField() || !isEditableNode(field)) return denied
+        val raw = field.text?.toString().orEmpty()
+        // SET_TEXT can change the display while leaving the calculator's expression empty.
+        // Use the editor's paste handler at the end of the existing expression instead.
+        val start = if (raw.trim() == "0") 0 else raw.length
+        val unsupported = denied.copy(keypadFallback = true)
+        if (!field.isFocused) field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        if (!field.refresh() || field.privateField() || keypad() != expected) return denied
+        if (!field.isFocused) return unsupported
+        if (field.textSelectionStart != start || field.textSelectionEnd != raw.length) {
+            val selection = Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, start)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, raw.length)
+            }
+            field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selection)
+        }
+        if (!field.refresh() || field.privateField() || keypad() != expected ||
+            field.text?.toString().orEmpty() != raw) return denied
+        if (!field.isFocused || field.textSelectionStart != start || field.textSelectionEnd != raw.length)
+            return unsupported
+        return pasteText(field, digits, calculator = true)
+    }
+
+    private fun isWhatsApp(root: AccessibilityNodeInfo) =
+        root.packageName?.toString() in setOf("com.whatsapp", "com.whatsapp.w4b")
+
     private fun findTextTargetInRoot(root: AccessibilityNodeInfo, wanted: String): TextTarget? {
         val nodes = mutableListOf<AccessibilityNodeInfo>()
         val truncated = BooleanArray(1)
         collectNodes(root, nodes, 0, truncated)
         // Never resolve/tap from an incomplete tree.
         if (truncated[0]) return null
-        val screenArea = realSize().let { it.x.toLong() * it.y.toLong() }.coerceAtLeast(1L)
+        val screen = realSize().let { Box(0, 0, it.x, it.y) }
+        val screenArea = screen.area.coerceAtLeast(1L)
 
         var best: AccessibilityNodeInfo? = null
         var bestScore = 0
         var bestLabel = ""
         var tied = false
+        var bestControl: AccessibilityNodeInfo? = null
+        var bestQuality = 0
+        val chatAction = isWhatsApp(root) && ChatChecks.actionName(wanted) in setOf("send", "delete")
+        val keys = if (wanted.length == 1 && wanted[0] in "0123456789+=") arithmeticKeys(nodes) else emptyMap()
         for (node in nodes) {
-            if (!node.isVisibleToUser) continue
+            if (!node.isVisibleToUser || !node.isEnabled || node.isPassword) continue
             val bounds = Rect()
             node.getBoundsInScreen(bounds)
-            if (bounds.width() <= 0 || bounds.height() <= 0) continue
-            val labels = if (node.isPassword) {
-                listOfNotNull(
-                    node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() },
-                    node.hintText?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                ).distinct()
-            } else {
-                listOfNotNull(
-                    node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() },
-                    node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() },
-                    node.hintText?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                ).distinct()
-            }
+            if (!bounds.intersects(0, 0, screen.right, screen.bottom)) continue
+            val key = keys[node.viewIdResourceName]
+            if (keys.isNotEmpty() && key != wanted) continue
+            val labels = listOfNotNull(
+                node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() },
+                node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() },
+                node.hintText?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            ).distinct().ifEmpty { listOfNotNull(key) }
             // Prefer the nearest clickable node/item, and judge its size instead of the
             // label's size so adjacent compact controls (bottom nav icons, toolbars) win.
             val clickableNode = if (node.isClickable) node else clickableAncestor(node)
+            if (clickableNode?.isEnabled == false) continue
             val actionBounds = Rect()
             if (clickableNode != null) {
                 clickableNode.getBoundsInScreen(actionBounds)
@@ -825,7 +1017,10 @@ class GlidewishAccessibilityService : AccessibilityService() {
             val toggleLike = node.isCheckable || className.contains("Switch", true) ||
                 className.contains("CheckBox", true) || className.contains("ToggleButton", true)
             for (label in labels) {
-                val base = matchScore(label, wanted)
+                val base = if (chatAction) {
+                    if (!ChatChecks.sameButton(wanted, label) || node.isEditable) continue
+                    1000
+                } else LabelMatch.score(label, wanted)
                 if (base <= 0) continue
                 var score = base
                 if (clickableNode != null) score += 200 else score -= 300
@@ -845,12 +1040,21 @@ class GlidewishAccessibilityService : AccessibilityService() {
                 }
                 // Heavy penalty for large containers so small exact controls beat wrappers.
                 score -= (areaFraction * 600).toInt().coerceAtMost(560)
-                if (score > bestScore) {
+                val control = clickableNode ?: node
+                val quality = when {
+                    base >= 960 && clickableNode != null -> 3
+                    base >= 960 -> 2
+                    else -> 1
+                }
+                if (quality > bestQuality || (quality == bestQuality && score > bestScore)) {
+                    // A strictly better candidate clears any tie from lower-scored ones.
+                    tied = false
+                    bestQuality = quality
+                    bestControl = control
                     bestScore = score
                     best = node
                     bestLabel = label
-                    tied = false
-                } else if (score == bestScore && best != null && best !== node && label != bestLabel) {
+                } else if (quality == bestQuality && bestControl != control && score == bestScore) {
                     tied = true
                 }
             }
@@ -858,22 +1062,17 @@ class GlidewishAccessibilityService : AccessibilityService() {
         val target = best ?: return null
 
         val clickable = if (target.isClickable) target else clickableAncestor(target)
-        val targetBounds = Rect()
-        target.getBoundsInScreen(targetBounds)
-        val clickBounds = Rect()
-        if (clickable != null) clickable.getBoundsInScreen(clickBounds)
-        val clickAreaFraction = if (clickBounds.width() > 0 && clickBounds.height() > 0) {
-            (clickBounds.width().toLong() * clickBounds.height()) / screenArea.toFloat()
-        } else {
-            1f
-        }
-        // Use the clickable item's own bounds unless it is a huge wrapper; in that case
-        // fall back to the label's bounds so the center does not land on a neighbour.
-        val tapBounds = if (clickable != null && clickBounds.width() > 0 && clickBounds.height() > 0 &&
-            clickAreaFraction <= 0.35f
-        ) clickBounds else targetBounds
-        val tapX = tapBounds.centerX()
-        val tapY = tapBounds.centerY()
+        val action = clickable?.let(::nodeBox)?.intersect(screen)
+        val labelBox = nodeBox(target)?.intersect(screen) ?: return null
+        val compact = action != null && UiGeometry.isCompactControl(action, screen) &&
+            !clickable.isEditable && !clickable.isScrollable
+        val intended = if (compact) action else labelBox
+        val parents = ancestors(clickable ?: target)
+        val others = nodes.filter { it.isVisibleToUser && it.isClickable && it != clickable && it !in parents }
+            .mapNotNull { nodeBox(it)?.intersect(screen) }
+            .filter { it.intersect(intended) != null }
+        val safe = UiGeometry.tapPoint(intended, screen, obstacles = others)
+        val (tapX, tapY) = safe ?: (labelBox.centerX to labelBox.centerY)
         val point = normalizedPoint(tapX, tapY)
         val windowId = try {
             root.windowId
@@ -881,11 +1080,12 @@ class GlidewishAccessibilityService : AccessibilityService() {
             0
         }
         return TextTarget(
-            bestLabel, clickable, tapX, tapY, point, clickAreaFraction,
+            bestLabel, clickable, tapX, tapY, point,
             node = target,
             rootPackage = root.packageName?.toString().orEmpty(),
             rootWindowId = windowId,
-            ambiguous = tied,
+            ambiguous = tied || safe == null,
+            useClick = compact && others.isEmpty(),
         )
     }
 
@@ -979,28 +1179,12 @@ class GlidewishAccessibilityService : AccessibilityService() {
             return ActionResult(false, "Could not tap the '$query' toggle", 150L)
         }
         val point = normalizedPoint(bounds.centerX(), bounds.centerY())
-        delay(500L)
-        val verified = findToggleCandidate(aliases)?.isOn
-        return when (verified) {
-            desiredOn -> ActionResult(
-                true,
-                "$query turned ${if (verified) "On" else "Off"} and was verified.",
-                350L,
-                point
-            )
-            null -> ActionResult(
-                true,
-                "Tapped '$query' once (was ${if (current) "On" else "Off"}). Check the fresh screenshot to confirm the new state.",
-                350L,
-                point
-            )
-            else -> ActionResult(
-                false,
-                "Tapped '$query' once, but it now reads ${if (verified) "On" else "Off"}. Do not tap it again; check the fresh screenshot.",
-                350L,
-                point
-            )
+        delay(250L)
+        val verified = OutcomeChecks.stable(desiredOn) {
+            if (isSensitiveScreen()) null else findToggleCandidate(aliases)?.isOn
         }
+        return if (verified) ActionResult(true, "Verified requested toggle state.", 100L, point, verified = true)
+        else ActionResult(false, "Toggle state unconfirmed. Do not tap again.", 0L, point, uncertain = true)
     }
 
     private fun toggleQueryAliases(name: String): Set<String> {
@@ -1409,40 +1593,49 @@ class GlidewishAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun focusedInputNode(): AccessibilityNodeInfo? = focusedField()?.node
+    /** Check the same input node and window on every read, even after approval or a redraw. */
+    private fun editorValue(field: FieldState): String? {
+        val node = field.node
+        val root = rootInActiveWindow ?: return null
+        if (root.windowId != node.windowId || root.packageName?.toString() != field.packageName ||
+            !node.refresh() || !node.isVisibleToUser || !node.isEnabled || !isEditableNode(node) ||
+            node.privateField() || isSensitiveScreen()) return null
+        if (!node.isFocused && focusedField()?.node != node) return null
+        return if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
+    }
 
-    fun typeText(text: String): ActionResult {
-        if (PrivacyRules.secretInput(text)) return ActionResult(false, "Possible code or credential blocked")
-        if (text.isEmpty()) return ActionResult(false, "No text to type", 200L)
-        if (topAppRoot() == null && rootInActiveWindow == null) {
-            return ActionResult(false, "Could not read the active window", 200L)
-        }
-        val field = focusedField()
-        if (field == null) {
-            Log.i(TAG, "type_text: no focused field. imeOpen=${imeWindow() != null} foreground=${foregroundSummary()}")
-            return ActionResult(false, "No focused text field. Tap the text field first.", 200L)
-        }
-        val focused = field.node
-        if (focused.privateField() || isSensitiveScreen()) return ActionResult(false, "Protected field")
-
+    internal suspend fun replaceText(field: FieldState?, text: String, clear: Boolean): ActionResult {
+        if (!clear && (text.isEmpty() || PrivacyRules.secretInput(text)))
+            return ActionResult(false, "Missing or protected input.", 0L)
+        val unavailable = ActionResult(false, "Editor missing, protected or changed. Inspect the field again.", 0L)
+        if (field == null) return unavailable
+        val previous = if (field.node.isShowingHintText) "" else field.fieldText
+        val before = editorValue(field) ?: return unavailable
+        if (before != previous) return unavailable
+        val success = ActionResult(true, if (clear) "Verified empty field." else "Verified text in the same field.",
+            100L, verified = true)
+        if (before == text) return success.copy(expectScreenChange = false)
+        val uncertain = ActionResult(false, "Editor content unconfirmed. Stop before submitting or repeating input.",
+            0L, uncertain = true)
         val arguments = Bundle().apply {
-            putCharSequence(
-                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                text
-            )
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        val set = try {
-            focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
+        val accepted = try {
+            field.node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
         } catch (_: Exception) {
-            false
+            return uncertain
         }
-        Log.i(
-            TAG,
-            "type_text: pkg=${field.packageName} class=${focused.className} editable=${focused.isEditable} " +
-                "focused=${focused.isFocused} setText=$set"
-        )
-        if (set) return ActionResult(true, "Entered text into the focused field", 400L)
+        if (!accepted && !clear) {
+            delay(300)
+            val after = editorValue(field)
+            if (OutcomeChecks.canPaste(before, after, field.node.isFocused)) {
+                pasteText(field.node, text)
+            }
+        }
+        return if (OutcomeChecks.stable(text) { editorValue(field) }) success else uncertain
+    }
 
+    private fun pasteText(focused: AccessibilityNodeInfo, text: String, calculator: Boolean = false): ActionResult {
         if (isSensitiveScreen() || focused.privateField()) return ActionResult(false, "Protected field")
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         val clipSet = try {
@@ -1460,8 +1653,10 @@ class GlidewishAccessibilityService : AccessibilityService() {
             false
         }
         if (clipSet) {
+            var rejected = false
             val pasted = try {
-                !isSensitiveScreen() && !focused.privateField() && focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                !isSensitiveScreen() && !focused.privateField() &&
+                    focused.performAction(AccessibilityNodeInfo.ACTION_PASTE).also { rejected = !it }
             } catch (_: Exception) {
                 false
             }
@@ -1476,31 +1671,13 @@ class GlidewishAccessibilityService : AccessibilityService() {
             }
             Log.i(TAG, "type_text: paste=$pasted")
             if (pasted) return ActionResult(true, "Pasted text into the focused field", 400L)
+            if (calculator && rejected) return ActionResult(false, "Paste rejected", keypadFallback = true)
         }
         return ActionResult(
             false,
             "Could not type into this field. The editor refused accessibility text input; try tapping the field again or use the on-screen keyboard.",
             150L
         )
-    }
-
-    fun clearText(): ActionResult {
-        if (topAppRoot() == null && rootInActiveWindow == null) {
-            return ActionResult(false, "Could not read the active window", 200L)
-        }
-        val focused = focusedInputNode()
-            ?: return ActionResult(false, "No focused text field. Tap the text field first.", 150L)
-        val arguments = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
-        }
-        if (focused.privateField() || isSensitiveScreen()) return ActionResult(false, "Protected field")
-        val cleared = try {
-            focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
-        } catch (_: Exception) {
-            false
-        }
-        return if (cleared) ActionResult(true, "Cleared the focused text field", 400L)
-        else ActionResult(false, "Could not clear this field. Try selecting the text and deleting it.", 150L)
     }
 
     suspend fun pressKey(key: String): ActionResult {
@@ -1631,7 +1808,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
     }
 
     internal fun chatScreen(): ChatScreen? {
-        val root = rootInActiveWindow ?: return null
+        val root = rootInActiveWindow ?: topAppRoot() ?: return null
         val nodes = mutableListOf<AccessibilityNodeInfo>()
         collectNodes(root, nodes, 0)
         return ChatScreen(root, nodes)
@@ -1657,7 +1834,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
         else ActionResult(false, "Could not press Enter on this field. Tap the search or submit button instead.", 150L)
     }
 
-    fun openApp(app: String): ActionResult {
+    suspend fun openApp(app: String): ActionResult {
         val query = app.trim().trimEnd('.')
         if (query.isEmpty()) return ActionResult(false, "No app name provided", 200L)
         val pm = packageManager
@@ -1718,13 +1895,23 @@ class GlidewishAccessibilityService : AccessibilityService() {
         return try {
             if (PrivacyRules.protectedApp(match.packageName, blocked) || PrivacyRules.protectedApp(match.label, blocked))
                 return ActionResult(false, "Protected app")
+            if (rootInActiveWindow?.packageName?.toString() == match.packageName) {
+                return ActionResult(true, "${match.label} is already in front. Kept current screen. Continue only unfinished steps.",
+                    0L, expectScreenChange = false, verified = true)
+            }
             val launch = pm.getLaunchIntentForPackage(match.packageName)
                 ?: Intent(Intent.ACTION_MAIN)
                     .addCategory(Intent.CATEGORY_LAUNCHER)
                     .setClassName(match.packageName, match.activityName)
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
             startActivity(launch)
-            ActionResult(true, "Opened ${match.label}", 900L)
+            val verified = OutcomeChecks.stable(match.packageName, attempts = 20) {
+                rootInActiveWindow?.packageName?.toString()
+            }
+            if (verified) ActionResult(true, "Verified ${match.label} in front.", 180L, verified = true)
+            else ActionResult(false, "Launch requested but foreground app unconfirmed. Stop before acting.", 0L, uncertain = true)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             ActionResult(false, "Could not open ${match.label}", 150L)
         }
@@ -1755,7 +1942,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
         val size = realSize()
         val x = Coordinates.toPx(nx, size.x)
         val y = Coordinates.toPx(ny, size.y)
-        val root = topAppRoot() ?: return null
+        val root = rootAt(x, y) ?: return null
         val nodes = mutableListOf<AccessibilityNodeInfo>()
         collectNodes(root, nodes, 0)
         var bestLabel: String? = null
@@ -1867,7 +2054,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
     fun isSensitiveScreen() = privacy().blocked
 
     fun foregroundSummary(): String {
-        val root = topAppRoot() ?: return ""
+        val root = rootInActiveWindow ?: topAppRoot() ?: return ""
         val pkg = root.packageName?.toString().orEmpty()
         if (pkg.isEmpty()) return ""
         val label = try {
@@ -1954,6 +2141,8 @@ class GlidewishAccessibilityService : AccessibilityService() {
             // Fail closed: a partial tree could omit a sensitive node.
             if (truncated[0]) return "(protected)"
             var headerWritten = roots.size == 1
+            val keys = arithmeticKeys(nodes)
+            if (keys.isNotEmpty()) builder.append("Arithmetic keypad. Use type_text once for the first whole number. The phone enters the operands and taps the operator and equals. Verify the result without repeating inputs.\n")
             for (node in nodes) {
                 if (!node.isVisibleToUser) continue
                 if (nodeMasked(node, privacy.masks)) continue
@@ -1970,7 +2159,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
                     text.isNotEmpty() && description.isNotEmpty() && text != description -> "$text | $description"
                     text.isNotEmpty() -> text
                     description.isNotEmpty() -> description
-                    else -> ""
+                    else -> keys[node.viewIdResourceName].orEmpty()
                 }
                 val state = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     node.stateDescription?.toString()?.trim().orEmpty()
@@ -2024,7 +2213,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
      * text/state, so quick-settings tiles read like "Bluetooth., Off" instead of just "Off".
      */
     fun controlsSummary(maxChars: Int = 1200): String {
-        val root = topAppRoot() ?: return ""
+        val root = rootInActiveWindow ?: topAppRoot() ?: return ""
         val privacy = privacy()
         if (privacy.blocked) return ""
         val nodes = mutableListOf<AccessibilityNodeInfo>()
@@ -2073,6 +2262,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
             if (labels.size >= 24) break
         }
         // Second pass: ordinary clickable/editable controls and their visible labels.
+        val keys = arithmeticKeys(nodes)
         outer@ for (node in nodes) {
             if (!node.isVisibleToUser) continue
             if (nodeMasked(node, privacy.masks)) continue
@@ -2107,6 +2297,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
                 if (state.isNotEmpty() && pieces.none { it.contains(state, ignoreCase = true) }) {
                     pieces.add(state)
                 }
+                if (pieces.isEmpty()) keys[node.viewIdResourceName]?.let { pieces.add(it) }
                 if (pieces.isEmpty() && editable) pieces.add("[text field]")
             }
             for (piece in pieces) {
@@ -2122,7 +2313,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
 
     /** Stable-ish fingerprint of what is visible, including windows and keyboard state. */
     fun screenSignature(): String {
-        val root = topAppRoot() ?: return "no-root"
+        val root = rootInActiveWindow ?: topAppRoot() ?: return "no-root"
         val nodes = mutableListOf<AccessibilityNodeInfo>()
         collectNodes(root, nodes, 0)
         val builder = StringBuilder(root.packageName?.toString().orEmpty())
@@ -2137,8 +2328,11 @@ class GlidewishAccessibilityService : AccessibilityService() {
                     } catch (_: Exception) {
                         ""
                     }
-                    if (pkg == packageName) null else "${window.type}:$pkg"
+                    // Ignore Glidewish's own overlays and transient shell overlay windows that
+                    // expose no package; hiding the HUD can briefly create one.
+                    if (pkg.isEmpty() || pkg == packageName) null else "${window.type}:$pkg"
                 }
+                .sorted()
                 .joinToString(",")
             builder.append("|windows=").append(windowInfo)
         } catch (_: Exception) {
@@ -2229,25 +2423,7 @@ class GlidewishAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun normalize(value: String): String =
-        value.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
-
-    private fun matchScore(label: String, query: String): Int {
-        val l = label.lowercase(Locale.ROOT).trim()
-        val q = query.lowercase(Locale.ROOT).trim()
-        if (l.isEmpty() || q.isEmpty()) return 0
-        val normalizedL = normalize(l)
-        val normalizedQ = normalize(q)
-        return when {
-            l == q -> 1000
-            normalizedL == normalizedQ -> 950
-            l.startsWith(q) -> 750 - minOf(200, l.length - q.length)
-            l.contains(q) -> 550 - minOf(200, l.length - q.length)
-            normalizedQ.length >= 3 && normalizedL.contains(normalizedQ) -> 500
-            q.split(Regex("\\s+")).all { it.length >= 2 && l.contains(it) } -> 350
-            else -> 0
-        }
-    }
+    private fun normalize(value: String) = LabelMatch.normalize(value)
 
     companion object {
         private const val TAG = "GlidewishService"

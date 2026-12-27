@@ -13,8 +13,11 @@ internal class FramePacer {
 internal class LiveInput {
     @Volatile var muted = false
     @Volatile var typing = false
+    @Volatile var paused = false
+    val sharesScreen get() = !paused && !typing
+    val voice get() = !muted && sharesScreen
+    val acceptsTools get() = sharesScreen
+
     fun listen(acting: Boolean, playback: Boolean, echoCancelled: Boolean, tail: Boolean) =
         voice && (echoCancelled || (!playback && (acting || !tail)))
-
-    val voice get() = !muted && !typing
 }

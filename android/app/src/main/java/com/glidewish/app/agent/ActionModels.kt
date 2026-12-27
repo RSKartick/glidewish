@@ -8,10 +8,26 @@ data class ActionResult(
     val point: Pair<Float, Float>? = null,
     /** False when the tool confirmed the screen is already in the requested state and did nothing. */
     val expectScreenChange: Boolean = true,
+    /** Only set when the formula editor could not accept a paste. */
+    val keypadFallback: Boolean = false,
+    /** The requested local state was read back, beyond dispatch or a changed frame. */
+    val verified: Boolean = false,
+    /** An input may have taken effect, but a required postcondition could not be confirmed. */
+    val uncertain: Boolean = false,
+    /** In-memory control identity for duplicate prevention. Never sent to the model. */
+    val tapIdentity: String? = null,
 )
 
 object ToolSchema {
     fun declarations(): org.json.JSONArray = org.json.JSONArray()
+        .put(
+            declaration(
+                name = "resolve_approval",
+                description = "Only after asking the pending question aloud and hearing the user's reply. Call alone once. Never repeat the pending action.",
+                properties = org.json.JSONObject().put("approved", property("BOOLEAN", "True only for clear user agreement. False for refusal or ambiguity.")),
+                required = listOf("approved")
+            )
+        )
         .put(
             declaration(
                 name = "point_at",
@@ -35,11 +51,49 @@ object ToolSchema {
         .put(
             declaration(
                 name = "choose_document",
-                description = "Choose a single exact visible filename from the file picker for WhatsApp. Verify Downloads and recipient first. This does not send. Inspect the preview and use tap_text Send only after approval.",
+                description = "Choose a single exact visible filename from the file picker for WhatsApp. Verify Downloads and recipient first. This does not send. Inspect the preview and use tap_text Send to trigger approval.",
                 properties = org.json.JSONObject()
                     .put("filename", property("STRING", "Complete visible filename with extension, no path"))
                     .put("recipient", property("STRING", "Exact intended WhatsApp chat name or number")),
                 required = listOf("filename", "recipient")
+            )
+        )
+        .put(
+            declaration(
+                name = "delete_message",
+                description = "In the open WhatsApp conversation, delete one exact visible message for me. Use this once for a clear local deletion request when chat confirmation is off. Check the correct chat and message first. Do not preselect the message or call tap_text Delete afterward. Use UNIQUE for one visible match or NEWEST or OLDEST after verifying the relevant chat edge.",
+                properties = deleteMessageProperties(),
+                required = listOf("text", "order")
+            )
+        )
+        .put(
+            declaration(
+                name = "delete_messages",
+                description = "Delete multiple explicitly requested messages for me in one WhatsApp command when chat confirmation is off. Verify the conversation and every requested bubble before calling. Provide one item per visible message. Use UNIQUE for distinct text and NEWEST or OLDEST for identical bubbles at the verified edge. Do not preselect, split the list into tool calls, or repeat after an uncertain result.",
+                properties = org.json.JSONObject().put(
+                    "messages", property("ARRAY", "The exact list of messages the user asked to delete")
+                        .put("items", org.json.JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", deleteMessageProperties())
+                            .put("required", org.json.JSONArray(listOf("text", "order"))))
+                ),
+                required = listOf("messages"),
+            )
+        )
+        .put(
+            declaration(
+                name = "delete_my_messages_today",
+                description = "For an explicit request to delete all messages the user sent today in the current WhatsApp conversation. Open the intended chat first. The phone checks today's date and the sender before each Delete for me. Do not substitute a whole-chat deletion or an unscoped list of messages.",
+                properties = org.json.JSONObject(),
+                required = emptyList(),
+            )
+        )
+        .put(
+            declaration(
+                name = "quote_message",
+                description = "In a verified Signal conversation, attach a specific visible text message as the quoted reply. Use this before typing or sending a reply to a particular message. Pass exact body text and choose UNIQUE unless you have verified NEWEST or OLDEST among duplicates. This prepares the quote and sends nothing.",
+                properties = deleteMessageProperties(),
+                required = listOf("text", "order")
             )
         )
         .put(
@@ -180,7 +234,7 @@ object ToolSchema {
         .put(
             declaration(
                 name = "press_key",
-                description = "Perform a phone system action or the keyboard Enter key. BACK = previous screen; HOME = leave or close the foreground app while preserving its Recents card; RECENTS = recent apps overview; NOTIFICATIONS = open the notification shade; QUICK_SETTINGS = open quick settings/status bar toggles (Wi-Fi, Bluetooth, flashlight, airplane mode, auto-rotate, Do Not Disturb, hotspot, etc.); DISMISS_SHADE = close the notification shade or quick settings; POWER_MENU = power options; SPLIT_SCREEN = toggle split screen; LOCK_SCREEN = lock the phone; SCREENSHOT = take a screenshot; MEDIA_PLAY_PAUSE = play or pause current media; ENTER = search only in chats. To send a message use tap_text on the visible Send button after confirmation. Do NOT use HOME to go to an app's home tab/page (tap the app's own 'Home' tab with tap_text instead).",
+                description = "Perform a phone system action or the keyboard Enter key. BACK = previous screen; HOME = leave or close the foreground app while preserving its Recents card; RECENTS = recent apps overview; NOTIFICATIONS = open the notification shade; QUICK_SETTINGS = open quick settings/status bar toggles (Wi-Fi, Bluetooth, flashlight, airplane mode, auto-rotate, Do Not Disturb, hotspot, etc.); DISMISS_SHADE = close the notification shade or quick settings; POWER_MENU = power options; SPLIT_SCREEN = toggle split screen; LOCK_SCREEN = lock the phone; SCREENSHOT = take a screenshot; MEDIA_PLAY_PAUSE = play or pause current media; ENTER = search only in chats. To send a message use tap_text on the visible Send button once and follow the tool result. Do NOT use HOME to go to an app's home tab/page (tap the app's own 'Home' tab with tap_text instead).",
                 properties = org.json.JSONObject()
                     .put(
                         "key",
@@ -264,6 +318,10 @@ object ToolSchema {
                 required = listOf("seconds")
             )
         )
+
+    private fun deleteMessageProperties() = org.json.JSONObject()
+        .put("text", property("STRING", "Exact bubble text without sender or timestamp"))
+        .put("order", property("STRING", "NEWEST, OLDEST or UNIQUE"))
 
     private fun property(type: String, description: String): org.json.JSONObject =
         org.json.JSONObject().put("type", type).put("description", description)

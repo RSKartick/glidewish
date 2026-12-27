@@ -4,6 +4,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LiveControlTest {
+    @Test fun pauseStopsAudioVideoAndActionsUntilResume() {
+        val input = LiveInput()
+        input.paused = true
+        assertFalse(input.listen(acting = true, playback = false, echoCancelled = true, tail = false))
+        assertFalse(input.sharesScreen)
+        assertFalse(input.acceptsTools)
+        input.muted = true
+        input.paused = false
+        assertTrue(input.acceptsTools)
+        assertTrue(input.sharesScreen)
+        assertFalse(input.voice)
+    }
+
+    @Test fun openingTheEditorStopsToolsAlongWithAudioAndVideo() {
+        val input = LiveInput()
+        input.typing = true
+        assertFalse(input.voice)
+        assertFalse(input.sharesScreen)
+        assertFalse(input.acceptsTools)
+        input.typing = false
+        assertTrue(input.acceptsTools)
+    }
     @Test fun skipCompressionBeforeDeadlineButHonorFreshFrameRequests() {
         val clock = FramePacer()
         assertTrue(clock.accept(1000, false))

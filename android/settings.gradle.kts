@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "Glidewish"
 include(":app")
+if (providers.gradleProperty("accuracyLab").isPresent) include(":accuracyLab")

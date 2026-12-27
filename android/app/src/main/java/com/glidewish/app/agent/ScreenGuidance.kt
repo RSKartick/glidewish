@@ -6,7 +6,7 @@ internal enum class ChatStage(val hint: String) {
     INBOX("Messaging entry visible. Open the inbox or find the requested conversation. Check the exact name or handle."),
     SEARCH("Search field active. Find the requested account here. Open the exact match and check the conversation header before typing a message."),
     COMPOSE("Possible message composer. Verify the chat header and use the message field. Inspect Send after typing."),
-    REVIEW("Send control visible. Verify recipient and exact draft. After approval use tap_text on Send once, then check the outgoing bubble."),
+    REVIEW("Send control visible. Verify recipient and exact draft. Use tap_text on Send once, then check the outgoing bubble."),
     OTHER("Back dismisses the top layer or goes up one screen. Reinspect after each Back.")
 }
 

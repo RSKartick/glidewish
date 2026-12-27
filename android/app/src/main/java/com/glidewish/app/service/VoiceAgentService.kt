@@ -25,6 +25,8 @@ import com.glidewish.app.agent.awaitFeed
 import com.glidewish.app.agent.Bubble
 import com.glidewish.app.agent.TaskSafety
 import com.glidewish.app.agent.ChatChecks
+import com.glidewish.app.agent.ChatConfirmation
+import com.glidewish.app.agent.TodayChatScope
 import com.glidewish.app.agent.BackGuard
 import com.glidewish.app.agent.VoiceOverride
 import com.glidewish.app.agent.DocumentTarget
@@ -61,6 +63,11 @@ import com.glidewish.app.agent.Prompts
 import com.glidewish.app.agent.ReplySpeechPolicy
 import com.glidewish.app.agent.RiskyActions
 import com.glidewish.app.agent.ToolRepeatGuard
+import com.glidewish.app.agent.GestureHistory
+import com.glidewish.app.agent.OutcomeChecks
+import com.glidewish.app.access.checkedOnDevice
+import com.glidewish.app.agent.Calculation
+import com.glidewish.app.agent.HoldTarget
 import com.glidewish.app.agent.ToolSchema
 import com.glidewish.app.audio.AudioPlayer
 import com.glidewish.app.audio.MicCapture
@@ -68,7 +75,8 @@ import com.glidewish.app.live.GeminiLiveClient
 import com.glidewish.app.live.LiveListener
 import com.glidewish.app.live.ToolCall
 import com.glidewish.app.overlay.CaptionOverlay
-import com.glidewish.app.overlay.ConfirmOverlay
+import kotlinx.coroutines.withTimeoutOrNull
+import com.glidewish.app.agent.VoiceApproval
 import com.glidewish.app.overlay.HudOverlay
 import com.glidewish.app.session.SessionBus
 import com.glidewish.app.settings.AppSettings
@@ -103,12 +111,12 @@ class VoiceAgentService : Service(), LiveListener {
     private var hud: HudOverlay? = null
     private val input = LiveInput()
     private fun listeningStatus() = when {
+        input.paused -> "Paused · resume to continue"
         input.typing -> "Typing · microphone and screen uploads paused"
         input.muted -> "Mic muted · tap Aa to type"
         else -> "Listening"
     }
     private var captionOverlay: CaptionOverlay? = null
-    private var confirmOverlay: ConfirmOverlay? = null
     private val captionLock = Any()
     private val captionBuffer = StringBuilder()
     private var captionHideTask: Runnable? = null
@@ -142,6 +150,8 @@ class VoiceAgentService : Service(), LiveListener {
     @Volatile
     private var lastActivityAt = 0L
     private val repeatGuard = ToolRepeatGuard(700L)
+    private var gestures = GestureHistory()
+    private var calculationStatus: ActionResult? = null
     private val loopGuard = ActionLoopGuard(LOOP_WINDOW_MS)
     @Volatile
     private var stopping = false
@@ -150,6 +160,7 @@ class VoiceAgentService : Service(), LiveListener {
     private var toolJob: Job? = null
 
     @Volatile private var queuedFrame = 0L
+    private var coordinateFrameBaseline: Long? = null
     private data class PostActionCapture(val fresh: Boolean, val visualChanged: Boolean)
 
     // Gestures never mute input. Guard against speaker feedback on devices without AEC.
@@ -157,6 +168,15 @@ class VoiceAgentService : Service(), LiveListener {
         val capture = mic ?: return
         val now = SystemClock.elapsedRealtime()
         val tail = now < unmuteNotBefore || (lastModelAudioAt > 0 && now - lastModelAudioAt < MIC_AUDIO_TAIL_MS)
+        val pending = pendingReview
+        if (pending != null) {
+            val wasListening = pending.listening
+            // AudioPlayer includes a playback drain margin. An extra 350 ms here clipped short replies.
+            val ready = pending.enableMic(player?.hasPendingAudio() == false && input.voice)
+            if (ready && !wasListening) SessionBus.setStatus("Listening for yes or no")
+            capture.muted = !ready
+            return
+        }
         capture.muted = !input.listen(acting, player?.hasPendingAudio() == true, capture.echoCancelled, tail)
     }
 
@@ -168,7 +188,9 @@ class VoiceAgentService : Service(), LiveListener {
     }
     @Volatile
     private var privateScreenActive = false
-    @Volatile private var reviewing = false
+    @Volatile private var pendingReview: PendingReview<ToolCall>? = null
+    private val reviewing get() = pendingReview != null
+    private var askReview: ((String, PendingReview<ToolCall>) -> Unit)? = null
     @Volatile
     private var placeholderJpeg: ByteArray? = null
 
@@ -209,6 +231,8 @@ class VoiceAgentService : Service(), LiveListener {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopSession("Idle")
+            ACTION_PAUSE -> setSessionPaused(true)
+            ACTION_RESUME -> setSessionPaused(false)
             ACTION_START -> beginSession(intent)
             else -> if (!SessionBus.state.value.running) stopSelf()
         }
@@ -281,10 +305,13 @@ class VoiceAgentService : Service(), LiveListener {
         val frameGate = FramePrivacyGate()
         val capture = ScreenCapture(this) { jpeg, policy -> handleFrame(id, jpeg, policy, frameGate) }
         nextVideoAt = 0L
+        postActionFrame = false
+        coordinateFrameBaseline = null
         input.muted = false
         input.typing = false
+        input.paused = false
         capture.shouldEncode = {
-            id == sessionId && !stopping && !reviewing && !input.typing && client?.ready == true &&
+            id == sessionId && !stopping && input.sharesScreen && client?.ready == true &&
                 GlidewishAccessibilityService.instance?.pointerShowing() != true
         }
         screenCapture = capture
@@ -297,7 +324,12 @@ class VoiceAgentService : Service(), LiveListener {
         }
         val micCapture = MicCapture { chunk ->
             val live = client
-            if (id == sessionId && !stopping && input.voice && live?.ready == true) live.sendAudio(chunk)
+            val pending = pendingReview
+            if (id == sessionId && !stopping && input.voice && live?.ready == true &&
+                (pending == null || pending.listening)) {
+                pending?.audioSent = true
+                live.sendAudio(chunk)
+            }
         }
         if (!micCapture.start()) {
             stopSession("Microphone unavailable")
@@ -313,25 +345,35 @@ class VoiceAgentService : Service(), LiveListener {
                 onStop = { stopSession("Idle") },
                 onMute = { muted ->
                     input.muted = muted
-                    if (muted) mic?.muted = true
+                    if (muted) {
+                        mic?.muted = true
+                        client?.endAudioInput()
+                    }
                     SessionBus.setStatus(listeningStatus())
                     updateNotification(listeningStatus())
                 },
                 onEditing = { editing ->
                     input.typing = editing
-                    if (editing) mic?.muted = true else screenCapture?.requestFrame()
+                    if (editing) {
+                        mic?.muted = true
+                        client?.endAudioInput()
+                        cancelCurrentRequest()
+                    } else {
+                        updateMic()
+                        screenCapture?.requestFrame()
+                    }
                     if (!stopping) SessionBus.setStatus(if (turnAwaitingReply) "Working…" else listeningStatus())
                 },
-                canEdit = { client?.ready == true && !acting && !turnAwaitingReply && !speaking },
+                canEdit = { client?.ready == true && !stopping && !input.paused },
                 submit = { text ->
-                    val accepted = id == sessionId && !acting && !stopping && !turnAwaitingReply &&
+                    val accepted = id == sessionId && !acting && !stopping && !input.paused && input.typing &&
                         !PrivacyRules.protectedCommand(text) && client?.sendText(text) == true
-                    if (accepted) onUserText(text)
+                    if (accepted) acceptUserText(text)
                     accepted
-                }
+                },
+                onPause = ::setSessionPaused,
             ).also { it.show() }
             captionOverlay = CaptionOverlay(this) { hud?.bounds() }
-            confirmOverlay = ConfirmOverlay(this)
         }
 
         SessionBus.captureStarted()
@@ -393,7 +435,7 @@ class VoiceAgentService : Service(), LiveListener {
     }
 
     private fun buildSystemPrompt(): String {
-        val base = Prompts.systemPrompt(this)
+        val base = Prompts.systemPrompt()
         val ownApp = try {
             val pm = packageManager
             @Suppress("DEPRECATION")
@@ -425,26 +467,26 @@ class VoiceAgentService : Service(), LiveListener {
         }
     }
 
-    private var nextVideoAt = 0L
+    @Volatile private var nextVideoAt = 0L
+    @Volatile private var postActionFrame = false
     private fun handleFrame(id: Long, jpeg: ByteArray, policy: ScreenPrivacy, gate: FramePrivacyGate) {
         val live = client
-        if (id != sessionId || stopping || input.typing || live?.ready != true) return
+        if (id != sessionId || stopping || !input.sharesScreen || live?.ready != true) return
         val now = SystemClock.elapsedRealtime()
-        if (now < nextVideoAt) return
+        if (now < nextVideoAt && !postActionFrame) return
         val current = GlidewishAccessibilityService.instance?.privacy()
-        val decision = gate.evaluate(now, reviewing, current == policy, policy.blocked)
+        val decision = gate.evaluate(now, false, current == policy, policy.blocked)
         if (decision == FrameDecision.HOLD) {
             // A window transition is not evidence that the destination is sensitive.
             // Never send pixels from a mismatched or blocked frame.
-            if (!reviewing) {
-                if (policy.blocked || current?.blocked != false) live.sendVideo(privacyPlaceholder())
-                nextVideoAt = now + 150L
-                screenCapture?.requestFrame()
-            }
+            if (policy.blocked || current?.blocked != false) live.sendVideo(privacyPlaceholder())
+            nextVideoAt = now + 150L
+            screenCapture?.requestFrame()
             return
         }
-        nextVideoAt = now + 1000L
         if (decision == FrameDecision.PRIVATE) {
+            postActionFrame = false
+            nextVideoAt = now + 1000L
             if (!privateScreenActive) {
                 privateScreenActive = true
                 SessionBus.log("Private screen hidden from Gemini")
@@ -470,7 +512,11 @@ class VoiceAgentService : Service(), LiveListener {
             screenCapture?.requestFrame()
             return
         }
-        if (!reviewing && live.sendVideo(jpeg) && sessionId == id) queuedFrame++
+        if (input.sharesScreen && live.sendVideo(jpeg) && sessionId == id) {
+            postActionFrame = false
+            nextVideoAt = now + 1000L
+            queuedFrame++
+        }
     }
 
     private fun privacyPlaceholder(): ByteArray {
@@ -523,7 +569,7 @@ class VoiceAgentService : Service(), LiveListener {
         }
         val speak = ReplySpeechPolicy.shouldSpeak(reply, currentUserRequest)
         var bytes = 0
-        val enqueueBuffered = AppSettings.speakReplies(this)
+        val enqueueBuffered = !reviewing && AppSettings.speakReplies(this)
         synchronized(speechLock) {
             if (speechDecided) return
             speakCurrentTurn = speak
@@ -547,6 +593,15 @@ class VoiceAgentService : Service(), LiveListener {
     }
 
     override fun onAudio(pcm: ByteArray) {
+        if (!input.acceptsTools || voiceStopped) return
+        pendingReview?.let {
+            if (it.asking) {
+                it.played = true
+                lastModelAudioAt = SystemClock.elapsedRealtime()
+                player?.enqueue(pcm)
+            }
+            return
+        }
         // Optional silent mode: captions still show, but no spoken audio is played.
         if (!AppSettings.speakReplies(this)) return
         val decided: Boolean
@@ -575,6 +630,15 @@ class VoiceAgentService : Service(), LiveListener {
     }
 
     override fun onUserText(text: String) {
+        if (!input.voice) return
+        acceptUserText(text)
+    }
+
+    private fun acceptUserText(text: String) {
+        pendingReview?.let {
+            if (input.voice) it.transcribe(text, SystemClock.elapsedRealtime())
+            return
+        }
         if (!turnAwaitingReply && !acting) voiceStopped = false
         var controlOnly = false
         if (acting) {
@@ -594,8 +658,13 @@ class VoiceAgentService : Service(), LiveListener {
         }
         dialogGrant = null
         SessionBus.appendUserText(text)
-        if (!turnAwaitingReply) {
+        if (!turnAwaitingReply || gestures.localDeleteFinished) {
             // First transcription of a new request: remember it to tell answers from actions.
+            gestures = GestureHistory()
+            repeatGuard.clear()
+            loopGuard.clear()
+            requests.complete(SystemClock.elapsedRealtime())
+            calculationStatus = null
             currentUserRequest = text
             turnAwaitingReply = true
             resetTurnSpeechState()
@@ -622,7 +691,11 @@ class VoiceAgentService : Service(), LiveListener {
     }
 
     override fun onModelText(text: String) {
+        if (!input.acceptsTools || voiceStopped) return
         lastActivityAt = SystemClock.elapsedRealtime()
+        // The model may say "sent" before the local action has even resumed.
+        if (pendingReview?.asking == false) return
+        pendingReview?.spoken?.append(text)
         SessionBus.appendModelText(text)
         val full = synchronized(captionLock) {
             if (!speaking) {
@@ -641,10 +714,25 @@ class VoiceAgentService : Service(), LiveListener {
         }
         // Decide as soon as the reply looks complete; otherwise wait for more text or
         // turnComplete. This keeps latency tiny for short "Done." / "Opened Chrome."
-        commitSpeech()
+        if (!reviewing) commitSpeech()
     }
 
     override fun onTurnComplete() {
+        if (!input.acceptsTools) return
+        pendingReview?.let {
+            synchronized(captionLock) { speaking = false }
+            scheduleCaptionHide()
+            if (it.asking) {
+                if (it.endQuestion()) updateMic()
+                else {
+                    SessionBus.log("Approval stopped: could not verify the spoken question")
+                    it.resolution.complete(null)
+                }
+            } else if (!it.resolution.isCompleted && !it.finishReplyTurn()) {
+                it.resolution.complete(null)
+            }
+            return
+        }
         // Decide with the complete reply text (also flushes buffered audio for answers).
         commitSpeech(final = true)
         val speakNow: Boolean
@@ -690,6 +778,41 @@ class VoiceAgentService : Service(), LiveListener {
         }
     }
 
+    private fun cancelCurrentRequest() {
+        val unanswered = batches.filterKeys { it.isActive }.values.flatten()
+        dialogGrant = null
+        onInterrupted()
+        voiceStopped = true
+        if (unanswered.isNotEmpty()) client?.sendToolResponses(unanswered.map {
+            it to JSONObject().put("ok", false).put("interrupted", true)
+                .put("result", "The user took over. Stop this plan and wait for a new request.")
+        })
+    }
+
+    private fun setSessionPaused(paused: Boolean) {
+        if (stopping || !SessionBus.state.value.running || input.paused == paused) return
+        input.paused = paused
+        if (paused) {
+            mic?.muted = true
+            client?.endAudioInput()
+            // Close an open editor before the paused state is shown.
+            if (input.typing) hud?.hide()
+            cancelCurrentRequest()
+        } else {
+            coordinateFrameBaseline = queuedFrame
+            nextVideoAt = 0L
+            screenCapture?.requestFrame()
+            lastActivityAt = SystemClock.elapsedRealtime()
+        }
+        hud?.setPaused(paused)
+        if (paused) hud?.show()
+        updateMic()
+        val status = listeningStatus()
+        SessionBus.setPaused(paused, status)
+        SessionBus.log(if (paused) "Paused by user" else "Resumed. Waiting for a new request.")
+        updateNotification(status)
+    }
+
     private fun showCaption(text: String) {
         if (!AppSettings.showCaptions(this)) {
             captionOverlay?.hide()
@@ -715,13 +838,31 @@ class VoiceAgentService : Service(), LiveListener {
         }
     }
 
+    private fun ToolCall.isSendRequest() = name == "tap_text" &&
+        ChatChecks.actionName(args.optString("text")) == "send" && args.length() == 1
+
     override fun onToolCalls(calls: List<ToolCall>) {
-        if (voiceStopped) {
-            client?.sendToolResponses(calls.map { it to JSONObject().put("ok", false).put("result", "User stopped the task. Await a new request.") })
+        if (!input.acceptsTools) {
+            client?.sendToolResponses(calls.map { it to JSONObject().put("ok", false)
+                .put("result", "The user has control. Wait for a new request.") })
             return
         }
-        if (input.typing) {
-            client?.sendToolResponses(calls.map { it to JSONObject().put("ok", false).put("result", "User is typing. Stop.") })
+        // The original coroutine owns the tool mutex until consent and target revalidation finish.
+        val pending = pendingReview
+        if (pending != null || calls.any { it.name == "resolve_approval" }) {
+            // Some Live turns repeat tap_text Send instead of using resolve_approval.
+            // Treat only that exact single call as a continuation, never dispatch a second tap.
+            val answer = calls.singleOrNull()?.takeIf {
+                it.name == "resolve_approval" || (pending?.pendingSend == true && it.isSendRequest())
+            }
+            if (pending != null && answer != null && pending.resolve(answer)) return
+            pending?.resolution?.complete(null)
+            client?.sendToolResponses(calls.map { it to JSONObject().put("ok", false)
+                .put("result", "No valid voice confirmation. Stop and wait for a new request.") })
+            return
+        }
+        if (voiceStopped) {
+            client?.sendToolResponses(calls.map { it to JSONObject().put("ok", false).put("result", "User stopped the task. Await a new request.") })
             return
         }
         val job = toolJob ?: return
@@ -759,7 +900,7 @@ class VoiceAgentService : Service(), LiveListener {
         // sees the result of the first tap before deciding on another. Extra actions that
         // arrive in the same batch are skipped and answered with an explanation.
         var actionSeenInBatch = false
-        for (call in calls) {
+        for ((index, call) in calls.withIndex()) {
             if (stopping) return
             val isAction = call.name in SCREEN_CHANGING_TOOLS && call.name != "wait"
             if (isAction) {
@@ -779,7 +920,15 @@ class VoiceAgentService : Service(), LiveListener {
             val pendingDialog = dialogGrant?.takeIf {
                 call.name == "tap_text" && it.label == call.args.optString("text").trim().lowercase()
             }
-            val loopReason = if (pendingDialog != null) null else loopGuard.blockReason(call.name, argsMap, SystemClock.elapsedRealtime())
+            val draftSend = call.name == "tap_text" && ChatChecks.actionName(call.args.optString("text")) == "send" &&
+                attachment == null && !screenIsHidden() &&
+                GlidewishAccessibilityService.instance?.chatScreen()?.let {
+                    it.textChat && !it.draft.isNullOrBlank() && it.button("send") != null
+                } == true
+            val actionWindow = if (call.name in setOf("tap", "tap_text", "long_press", "double_tap"))
+                GlidewishAccessibilityService.instance?.rootInActiveWindow?.windowId else null
+            val loopReason = if (pendingDialog != null || draftSend) null else loopGuard.blockReason(
+                call.name, argsMap, SystemClock.elapsedRealtime(), window = actionWindow)
             if (loopReason != null) {
                 Log.i(TAG, "Loop guard blocked ${call.name}")
                 SessionBus.log("Loop prevented: ${describe(call)}")
@@ -791,7 +940,7 @@ class VoiceAgentService : Service(), LiveListener {
                 continue
             }
             val isBack = call.name == "press_key" && call.args.optString("key").trim().equals("BACK", true)
-            val dedupe = pendingDialog == null && call.name in DEDUPED_TOOLS && !isBack
+            val dedupe = pendingDialog == null && !draftSend && call.name in DEDUPED_TOOLS && !isBack
             val signature = if (dedupe) {
                 ToolRepeatGuard.signature(call.name, argsMap)
             } else {
@@ -822,12 +971,34 @@ class VoiceAgentService : Service(), LiveListener {
                     null
                 }
             }
-            val rawResult = executeTool(call)
+            val requestHistory = gestures
+            var review: PendingReview<ToolCall>? = null
+            val batch = kotlin.coroutines.coroutineContext[Job]
+            askReview = { prompt, pending ->
+                review = pending
+                pending.pendingSend = call.isSendRequest()
+                responses.add(call to JSONObject().put("ok", false).put("approval_pending", true)
+                    .put("question", prompt)
+                    .put("result", "No action yet. Speak the question verbatim now, end your turn, then call resolve_approval alone after the user's reply."))
+                for (extra in calls.drop(index + 1)) responses.add(extra to JSONObject().put("ok", false)
+                    .put("result", "Skipped during approval."))
+                client?.sendToolResponses(responses)
+                responses.clear()
+                if (batch != null) batches[batch] = emptyList()
+            }
+            val rawResult = try {
+                executeTool(call)
+            } finally {
+                askReview = null
+            }
             val result = if (call.name == "get_ui_tree" && screenIsHidden())
                 ActionResult(false, "Protected screen. Tree withheld.") else rawResult
             kotlin.coroutines.coroutineContext.ensureActive()
             Log.i(TAG, "Executed ${call.name} -> ${result.ok}")
-            if (call.name != "get_ui_tree") SessionBus.log(if (result.ok) "✓ ${result.message}" else "✗ ${result.message}")
+            if (call.name != "get_ui_tree") {
+                val marker = if (result.uncertain) "?" else if (!result.ok) "✗" else if (result.verified) "✓" else "·"
+                SessionBus.log("$marker ${result.message}")
+            }
             val payload = JSONObject().put("ok", result.ok).put("result", result.message)
             if (attachment != null) payload.put("attachment", "Pending file selection. Never press Enter or send by coordinates. Verify preview then tap_text Send.")
             if (call.name == "open_app" && result.ok) dismissed.clear()
@@ -836,14 +1007,23 @@ class VoiceAgentService : Service(), LiveListener {
                 if (!screenIsHidden() && acc != null && acc.isRecentsVisible())
                     payload.put("visible_recent_cards", org.json.JSONArray(acc.recentCardLabels()))
             }
-            if (tracked) payload.put("verification", "Check the requested outcome independently. Input acceptance alone proves no task outcome.")
-            if (tracked && result.expectScreenChange && (result.ok || call.name == "select_message" || call.name == "tap_text")) {
+            var observedChange: Boolean? = null
+            if (tracked && result.expectScreenChange && (review == null || review?.confirmed == true) &&
+                (result.ok || call.name == "select_message" || call.name == "tap_text")) {
                 // Let the UI settle (keyboard, formatting toolbar, page or camera switch
                 // transition), wait for a genuinely fresh frame, and push it to the model
                 // together with grounded accessibility + visual screen feedback.
-                val post = capturePostAction(beforeVisual, beforeUi, result.settleMs)
+                val post = if (result.verified && !screenIsHidden()) {
+                    // The tool verified its outcome locally. Return the new controls now,
+                    // and wait for new pixels only if the next action needs coordinates.
+                    coordinateFrameBaseline = queuedFrame
+                    screenCapture?.requestFrame()
+                    PostActionCapture(false, false)
+                } else capturePostAction(beforeVisual, beforeUi, result.settleMs)
                 payload.put("fresh_frame_queued", post.fresh)
-                if (!post.fresh) payload.put("frame_warning", "No new screenshot queued after settling. Inspect get_ui_tree before acting or claiming success.")
+                if (!post.fresh) payload.put("frame_warning", if (result.verified)
+                    "Local outcome verified. Use the fresh visible controls for the next labeled action."
+                    else "No new screenshot queued after settling. Inspect get_ui_tree before acting or claiming success.")
                 if (!awaitVisibleFeedback { screenIsHidden() }) {
                     payload.put("fresh_frame_queued", false)
                     if (privateScreenActive) payload.put("screen_hidden", true)
@@ -864,9 +1044,10 @@ class VoiceAgentService : Service(), LiveListener {
                                 val uiChanged = beforeUi != afterUi
                                 val visualChanged = post.visualChanged && call.name !in SCROLL_TOOLS
                                 val changed = uiChanged || visualChanged
+                                observedChange = changed
                                 payload.put("screen_changed", changed)
                                 payload.put("visual_changed", post.visualChanged)
-                                if (!changed && call.name != "wait") {
+                                if (!changed && !result.verified && call.name != "wait") {
                                     payload.put(
                                         "note",
                                         if (call.name in SCROLL_TOOLS) UNCHANGED_SWIPE_NOTE else UNCHANGED_NOTE
@@ -880,15 +1061,52 @@ class VoiceAgentService : Service(), LiveListener {
                     }
                 }
             }
-            if (result.ok) {
-                loopGuard.record(call.name, argsMap, SystemClock.elapsedRealtime(), result.point)
+            if (tracked && call.name != "wait") {
+                val status = if (result.uncertain) "unverified"
+                    else OutcomeChecks.status(result.ok, result.verified, observedChange)
+                payload.put("verification", status)
+                if (result.uncertain) {
+                    requestHistory.pauseForVerification()
+                    payload.put("note", "Stop. The required state was not confirmed. Do not submit, repeat or continue until a new user request.")
+                } else if (status == "unverified") {
+                    result.tapIdentity?.let(requestHistory::rememberUnverified)
+                    payload.put("note", "Input dispatched, effect unknown. Inspect the screen. Do not repeat the input or claim success.")
+                }
+            }
+            if (result.ok && !draftSend) {
+                loopGuard.record(call.name, argsMap, SystemClock.elapsedRealtime(), result.point, actionWindow)
             }
             if (signature != null) {
                 repeatGuard.record(signature, SystemClock.elapsedRealtime())
             }
+            val pending = review
+            if (pending != null) {
+                val continuation = pending.resolution.await()?.call
+                if (continuation != null) {
+                    responses.add(continuation to payload)
+                } else {
+                    // No tool ID to answer. Give local feedback without injecting a synthetic
+                    // user message into Gemini or allowing a second attempt.
+                    turnAwaitingReply = false
+                    requests.interrupt()
+                    val note = when {
+                        pending.asking -> "Stopped. Could not verify the spoken question."
+                        !pending.answered -> "Stopped. No voice reply received."
+                        !pending.confirmed -> "Stopped. No clear approval heard."
+                        !result.ok && !result.uncertain -> "Action stopped. Could not verify the target."
+                        result.uncertain || !result.verified -> "Action attempted. Check the result."
+                        pending.pendingSend -> "New message appeared in the chat."
+                        else -> "Action verified."
+                    }
+                    SessionBus.log(note)
+                    showCaption(note)
+                    scheduleCaptionHide()
+                }
+                break
+            }
             responses.add(call to payload)
         }
-        client?.sendToolResponses(responses)
+        if (responses.isNotEmpty()) client?.sendToolResponses(responses)
         if (!stopping && SessionBus.state.value.running) {
             SessionBus.setStatus(listeningStatus())
         }
@@ -904,32 +1122,38 @@ class VoiceAgentService : Service(), LiveListener {
         beforeUi: String?,
         settleMs: Long,
     ): PostActionCapture {
-        delay(settleMs)
+        delay(minOf(100L, settleMs))
         val capture = screenCapture ?: return PostActionCapture(false, false)
+        val settledAt = SystemClock.elapsedRealtime() + (settleMs - 100L).coerceAtLeast(0L)
         val beforeSeq = queuedFrame
-        val deadline = SystemClock.elapsedRealtime() + MAX_FRESH_FRAME_WAIT_MS
+        val deadline = settledAt + MAX_FRESH_FRAME_WAIT_MS
         var lastChangedTree: String? = null
         var visualChanged: Boolean
-        while (true) {
-            capture.requestFrame()
-            delay(FRAME_POLL_MS)
-            val fresh = queuedFrame > beforeSeq
-            val afterUi = if (beforeUi != null) {
-                try {
-                    GlidewishAccessibilityService.instance?.screenSignature() ?: beforeUi
-                } catch (_: Exception) {
+        postActionFrame = true
+        try {
+            while (true) {
+                capture.requestFrame()
+                delay(FRAME_POLL_MS)
+                val fresh = queuedFrame > beforeSeq
+                val afterUi = if (beforeUi != null) {
+                    try {
+                        if (screenIsHidden()) beforeUi else GlidewishAccessibilityService.instance?.screenSignature() ?: beforeUi
+                    } catch (_: Exception) {
+                        beforeUi
+                    }
+                } else {
                     beforeUi
                 }
-            } else {
-                beforeUi
+                val uiChanged = beforeUi != null && afterUi != null && afterUi != beforeUi
+                val stableChange = uiChanged && afterUi == lastChangedTree
+                lastChangedTree = afterUi.takeIf { uiChanged }
+                visualChanged = VisualDiff.changed(beforeVisual, capture.latestVisualSignature, VISUAL_CHANGE_THRESHOLD)
+                val now = SystemClock.elapsedRealtime()
+                // A stable accessibility tree can answer before the next video slot.
+                if ((stableChange && (fresh || now >= settledAt)) || (now >= settledAt && fresh && visualChanged && !uiChanged) || now >= deadline) break
             }
-            val uiChanged = beforeUi != null && afterUi != null && afterUi != beforeUi
-            val stableChange = uiChanged && afterUi == lastChangedTree
-            lastChangedTree = afterUi.takeIf { uiChanged }
-            visualChanged = VisualDiff.changed(beforeVisual, capture.latestVisualSignature, VISUAL_CHANGE_THRESHOLD)
-            val now = SystemClock.elapsedRealtime()
-            // A stable accessibility tree can answer before the next video slot.
-            if (stableChange || (fresh && visualChanged && !uiChanged) || now >= deadline) break
+        } finally {
+            postActionFrame = false
         }
         return PostActionCapture(queuedFrame > beforeSeq, visualChanged)
     }
@@ -946,85 +1170,375 @@ class VoiceAgentService : Service(), LiveListener {
 
     private data class Selection(
         val owner: String, val window: Int, val bubble: Bubble, val order: String,
-        val signature: String, val expires: Long, val dialog: Boolean = false,
+        val signature: String, val expires: Long,
+        val row: android.view.accessibility.AccessibilityNodeInfo, val dialog: Boolean = false,
+        val toolbarOnly: Boolean = false,
     )
     private var lastHomeApp: LastHomeApp? = null
     private var selection: Selection? = null
     private val dismissed = linkedSetOf<String>()
 
-    private suspend fun selectMessage(call: ToolCall, acc: GlidewishAccessibilityService): ActionResult {
+    private suspend fun selectMessage(
+        call: ToolCall, acc: GlidewishAccessibilityService, atomicDelete: Boolean = false,
+        orderPreflighted: Boolean = false, knownRow: android.view.accessibility.AccessibilityNodeInfo? = null,
+    ): ActionResult {
         selection = null
         val screen = acc.chatScreen() ?: return ActionResult(false, "Chat unavailable")
         val order = call.args.optString("order").uppercase(Locale.ROOT)
         val text = call.args.optString("text")
-        if (!ChatChecks.consistentOrder(currentUserRequest, order)) {
+        if (!orderPreflighted && !ChatChecks.consistentOrder(currentUserRequest, order)) {
             return ActionResult(false, "Message order conflicts with the request. No selection made.")
         }
-        val (target, row) = screen.pick(text, order)
+        val (target, row) = (if (knownRow == null) screen.pick(text, order) else screen.pickKnownRow(text, knownRow))
             ?: return ActionResult(false, "No unambiguous long-clickable message. Inspect the chat. Do not delete.")
-        if (!acc.clickNode(row, hold = true)) {
+        val before = screen.rows(text)
+        if (!acc.holdChatMessage(row)) {
             return ActionResult(false, "Message selection rejected. Do not delete.")
         }
-        delay(550)
-        val after = if (screenIsHidden()) null else acc.chatScreen()
-        if (after == null || screen.owner != after.owner || screen.window != after.window ||
-            !after.verified(target) || screen.rows(text) != after.rows(text).map { it.copy(selected = false) }) {
+        var verifiedBubble: Bubble? = null
+        var toolbarOnly = false
+        val selected = OutcomeChecks.stable(true, attempts = 16) {
+            val after = if (screenIsHidden()) null else acc.chatScreen()?.takeIf {
+                screen.owner == it.owner && screen.window == it.window &&
+                    (!it.whatsapp || it.button("delete") != null)
+            }
+            val marked = after?.selectionAfter(before, target, row)
+            val byToolbar = if (atomicDelete && marked == null) after?.toolbarSelection(before, target, row) else null
+            val current = marked ?: byToolbar
+            toolbarOnly = byToolbar != null
+            val stable = current != null && current == verifiedBubble
+            verifiedBubble = current
+            stable
+        }
+        if (!selected) {
             return ActionResult(false, "Could not verify the exact selected message. Stop. Do not delete or retry.")
         }
-        selection = Selection(screen.owner, screen.window, target, order, acc.screenSignature(),
-            SystemClock.elapsedRealtime() + 90000)
-        return ActionResult(true, "Verified one $order visible exact match selected. Check sender, timestamp and chat order before deletion.")
+        val lifetime = if (toolbarOnly) 6000L else 90000L
+        selection = Selection(screen.owner, screen.window, requireNotNull(verifiedBubble), order, acc.screenSignature(),
+            SystemClock.elapsedRealtime() + lifetime, row, toolbarOnly = toolbarOnly)
+        return ActionResult(true, "Verified one $order visible exact match selected. Check sender, timestamp and chat order before deletion.", verified = true)
+    }
+
+    private suspend fun deleteMyMessagesToday(
+        call: ToolCall, acc: GlidewishAccessibilityService, request: String,
+        history: GestureHistory, extraRisk: Boolean,
+    ): ActionResult {
+        val initial = acc.chatScreen()?.takeIf { it.whatsapp && it.hasChatComposer && !it.hasDelete }
+            ?: return ActionResult(false, "Open the intended WhatsApp chat without a message selected.")
+        if (extraRisk || !ChatConfirmation.allowsMyMessagesToday(request) ||
+            !directChatStillAllowed(request, history) || history.attemptedChatAction(initial.owner, "delete"))
+            return ActionResult(false, "Could not verify a new request to delete your messages from today in this chat.")
+
+        val today = java.time.LocalDate.now()
+        val header = initial.conversationHeader
+        var removed = 0
+        var unsupported = false
+        var precedingKeys = emptySet<String>()
+        fun current() = if (!directChatStillAllowed(request, history) || screenIsHidden() ||
+            java.time.LocalDate.now() != today || GlidewishAccessibilityService.instance !== acc) null
+            else acc.chatScreen()?.takeIf {
+                it.owner == initial.owner && it.window == initial.window &&
+                    (header == null || it.conversationHeader == header)
+            }
+        fun partial(reason: String) =
+            ActionResult(false, "Verified $removed deletions for me. $reason", uncertain = removed > 0)
+        fun complete() = if (unsupported) partial("Some messages with no selectable text still need review.")
+            else ActionResult(true, "Verified $removed identifiable outgoing text messages from today deleted for me.",
+                verified = true)
+        suspend fun move(from: com.glidewish.app.access.ChatScreen, towardLatest: Boolean): Boolean {
+            if (requests.overActionLimit()) return false
+            val before = acc.screenSignature()
+            if (!from.moveHistory(towardLatest)) return false
+            return awaitFeed(before, read = {
+                current()?.let { FeedFrame(acc.screenSignature(), it.loading) }
+            }) == FeedState.MOVED
+        }
+
+        hideOverlaysForAction()
+        return try {
+            delay(50L)
+            var page = current() ?: return partial("The chat or request changed.")
+            // If today's divider is off-screen, start from this chat's latest edge and
+            // walk toward older messages until WhatsApp exposes the date boundary.
+            if (page.dayDividers(today).none { it.today }) {
+                while (page.historyAtEdge(towardLatest = true) != true) {
+                    if (!move(page, towardLatest = true)) return partial("Could not verify the latest end of the chat.")
+                    page = current() ?: return partial("The chat or request changed.")
+                }
+                while (page.dayDividers(today).none { it.today }) {
+                    if (page.historyAtEdge(towardLatest = true) == true &&
+                        page.dayDividers(today).maxByOrNull { it.top }?.knownOlder == true)
+                        return complete()
+                    if (page.historyAtEdge(towardLatest = false) == true || !move(page, towardLatest = false))
+                        return partial("Could not locate today's date divider.")
+                    page = current() ?: return partial("The chat or request changed.")
+                }
+            }
+
+            while (true) {
+                val dates = page.dayDividers(today)
+                val messages = page.dayMessages()
+                val inScope = TodayChatScope.verifiedRows(messages.map { it.position }, dates, precedingKeys)
+                if (inScope.isEmpty() && dates.none { it.today }) {
+                    if (page.historyAtEdge(towardLatest = true) == true &&
+                        dates.maxByOrNull { it.top }?.knownOlder == true) return complete()
+                    return partial("Could not verify today's date after the chat moved.")
+                }
+                val outgoing = messages.filter { it.position in inScope && it.outgoing }
+                unsupported = unsupported || outgoing.any { it.textTarget == null }
+                val candidate = outgoing.firstOrNull { it.textTarget != null }
+                precedingKeys = TodayChatScope.uniqueKeys(inScope)
+                if (candidate != null) {
+                    if (requests.overActionLimit()) return partial("The request reached its action limit.")
+                    val (bubble, row) = requireNotNull(candidate.textTarget)
+                    val wasAtLatest = page.historyAtEdge(towardLatest = true) == true
+                    precedingKeys = precedingKeys - candidate.position.key
+                    val select = call.copy(args = JSONObject().put("text", bubble.text).put("order", "UNIQUE"))
+                    val selected = selectMessage(select, acc, atomicDelete = true, orderPreflighted = true, knownRow = row)
+                    val ticket = selection
+                    if (!selected.ok || ticket == null) return partial(selected.message)
+                    val result = deleteForMe(
+                        call, acc, ticket, "delete", direct = true, request, history, hudAlreadyHidden = true,
+                        reserveTap = { removed > 0 || history.beginChatAction(initial.owner, "delete") },
+                    )
+                    if (!result.verified) return partial(result.message)
+                    removed++
+                    page = current() ?: return partial("The chat or request changed.")
+                    if (wasAtLatest && inScope.size == 1 && dates.any { it.today } &&
+                        page.dayDividers(today).none { it.today } && page.dayMessages().none { it.outgoing }) return complete()
+                    continue
+                }
+                if (page.historyAtEdge(towardLatest = true) == true) return complete()
+                if (!move(page, towardLatest = true))
+                    return partial("Could not verify the rest of today's messages.")
+                page = current() ?: return partial("The chat or request changed.")
+            }
+            @Suppress("UNREACHABLE_CODE")
+            complete()
+        } finally {
+            if (history.attemptedChatAction(initial.owner, "delete")) history.finishLocalDelete()
+            selection = null
+            restoreOverlaysAfterAction()
+        }
+    }
+
+    private suspend fun deleteMessage(
+        call: ToolCall, acc: GlidewishAccessibilityService, request: String, history: GestureHistory,
+        extraRisk: Boolean, continueSelection: Boolean,
+    ): ActionResult {
+        val chat = acc.chatScreen()?.takeIf { it.whatsapp }
+            ?: return ActionResult(false, "Open the intended WhatsApp conversation before deleting a message.")
+        if (AppSettings.confirmChat(this))
+            return ActionResult(false, "Chat confirmation is on. Use select_message, then tap_text Delete.")
+        if (!ChatConfirmation.direct(request, "delete", localDelete = true, extraRisk = extraRisk) ||
+            !directChatStillAllowed(request, history)) {
+            Log.i(TAG, "WhatsApp local delete stopped: request not eligible")
+            return ActionResult(false, "Could not establish a clear, current Delete for me request. No deletion attempted.")
+        }
+        val batch = call.name == "delete_messages"
+        val targetCalls = if (!batch) listOf(call) else {
+            val items = call.args.optJSONArray("messages")
+                ?: return ActionResult(false, "Supply the exact messages to delete.")
+            if (items.length() < 2 || items.length() - 1 + requests.actions > RequestTracker.MAX_ACTIONS)
+                return ActionResult(false, "This delete list exceeds the remaining action budget or needs at least two messages.")
+            (0 until items.length()).map { index ->
+                val item = items.optJSONObject(index)
+                    ?: return ActionResult(false, "Each entry needs exact message text and an order.")
+                call.copy(name = "delete_message", args = item)
+            }
+        }
+        if (!ChatConfirmation.allowsLocalDeleteCount(request, targetCalls.size))
+            return ActionResult(false, "The deletion count does not match the request. Use delete_messages for the complete requested list.")
+        val conversationHeader = if (batch) chat.conversationHeader else null
+        if (batch) {
+            val targets = targetCalls.map {
+                ChatChecks.DeleteTarget(it.args.optString("text"), it.args.optString("order").uppercase(Locale.ROOT))
+            }
+            val visible = targets.map { it.text }.distinct().associateWith(chat::rows)
+            val duplicateOrderValid = targets.all {
+                visible.getValue(it.text).size <= 1 || ChatChecks.consistentOrder(request, it.order)
+            }
+            if (selection != null || chat.hasDelete || !duplicateOrderValid ||
+                !ChatChecks.canPlanDeletes(targets, visible))
+                return ActionResult(false, "The complete list could not be verified in this chat. Nothing was deleted.")
+        }
+        val existing = selection?.takeIf {
+            !it.dialog && it.owner == chat.owner && it.window == chat.window &&
+                it.expires > SystemClock.elapsedRealtime() && ChatChecks.consistentOrder(request, it.order)
+        }
+        if (continueSelection && existing == null)
+            return ActionResult(false, "No verified message selection to delete.")
+        if (existing != null && !batch && !continueSelection && !ChatChecks.resumesSelection(
+                existing.bubble, existing.order, call.args.optString("text"),
+                call.args.optString("order").uppercase(Locale.ROOT),
+            ))
+            return ActionResult(false, "The delete request references a different message from the current selection.")
+        if (existing == null && !chat.hasChatComposer)
+            return ActionResult(false, "Open the chat with no message selected before choosing a new one.")
+        if (history.attemptedChatAction(chat.owner, "delete"))
+            return ActionResult(false, "This request already attempted deletion. Inspect the chat without repeating.")
+        hideOverlaysForAction()
+        return try {
+            delay(50L)
+            fun partial(verified: Int, result: ActionResult): ActionResult =
+                if (!batch) result else result.copy(
+                    message = "Verified $verified of ${targetCalls.size} deletions. ${result.message}",
+                    uncertain = result.uncertain || verified > 0,
+                )
+            var verified = 0
+            for ((index, targetCall) in targetCalls.withIndex()) {
+                if (!directChatStillAllowed(request, history) || screenIsHidden() ||
+                    acc.chatScreen()?.let { it.owner == chat.owner && it.window == chat.window &&
+                        (conversationHeader == null || conversationHeader == it.conversationHeader) } != true ||
+                    (index > 0 && requests.overActionLimit())) {
+                    return partial(verified, ActionResult(false, "The chat, request or action budget changed. Stopped."))
+                }
+                val ticket = existing ?: run {
+                    val selected = selectMessage(targetCall, acc, atomicDelete = true, orderPreflighted = batch)
+                    if (!selected.ok) {
+                        Log.i(TAG, "WhatsApp local delete stopped: selection failed")
+                        return partial(verified, selected)
+                    }
+                    selection ?: return partial(verified, ActionResult(false, "Message selection expired."))
+                }
+                Log.i(TAG, "WhatsApp local delete: selection verified, opening toolbar action")
+                val result = deleteForMe(
+                    targetCall, acc, ticket, "delete", direct = true, request, history, hudAlreadyHidden = true,
+                    reserveTap = { index > 0 || history.beginChatAction(chat.owner, "delete") },
+                )
+                if (!batch) return result
+                if (!result.verified) return partial(verified, result)
+                verified++
+            }
+            ActionResult(true, "Verified $verified messages deleted for me.", verified = true)
+        } finally {
+            if (history.attemptedChatAction(chat.owner, "delete")) history.finishLocalDelete()
+            selection = null
+            restoreOverlaysAfterAction()
+        }
     }
 
     private suspend fun deleteForMe(
-        call: ToolCall, acc: GlidewishAccessibilityService, ticket: Selection, label: String
+        call: ToolCall, acc: GlidewishAccessibilityService, ticket: Selection, label: String,
+        direct: Boolean, request: String, history: GestureHistory, hudAlreadyHidden: Boolean = false,
+        reserveTap: () -> Boolean = { true },
     ): ActionResult {
+        fun requestStillAllowsDelete() = !direct || directChatStillAllowed(request, history)
         fun active() = if (GlidewishAccessibilityService.instance !== acc || stopping ||
             SystemClock.elapsedRealtime() >= ticket.expires || screenIsHidden()) null
             else acc.chatScreen()?.takeIf { it.whatsapp && it.owner == ticket.owner }
-        fun toolbar() = active()?.takeIf {
-            it.window == ticket.window && it.verified(ticket.bubble) &&
-                ticket.signature != "no-root" && ticket.signature == acc.screenSignature() &&
+        fun selectedChat() = active()?.takeIf {
+            val correctRow = it.stillSelected(ticket.bubble.text, ticket.row)
+            val toolbarMatch = hudAlreadyHidden && ticket.toolbarOnly &&
+                it.toolbarSelection(listOf(ticket.bubble), ticket.bubble, ticket.row) != null
+            it.window == ticket.window && (correctRow || toolbarMatch) &&
                 it.button("delete for me") == null
-        }?.button(label)
+        }
         fun dialog(): DeleteDialog? {
             val screen = active() ?: return null
             if (screen.button("delete for me") == null) return null
-            if (screen.window == ticket.window && screen.button("cancel") == null &&
-                screen.button("delete for everyone") == null) return null
-            return DeleteDialog(screen.owner, screen.window, acc.screenSignature())
+            val signature = acc.screenSignature().takeUnless { it == "no-root" } ?: return null
+            return DeleteDialog(screen.owner, screen.window, signature)
         }
+        var matchesBefore = 0
+        var survivors = emptySet<android.view.accessibility.AccessibilityNodeInfo>()
+        var toolbarOpened = false
+        var toolbarFailure = "Could not verify the selected message."
+        var dialogVerified = false
+        var overlaysHidden = false
         var denied: ActionResult? = null
         val done = try {
             LocalDeleteFlow.run(
                 approve = {
-                    if (toolbar() == null) false else {
+                    if (direct) true else if (selectedChat()?.button(label) == null) false else {
                         denied = maybeConfirmRisky(call, acc, true)
                         denied == null
                     }
                 },
                 open = {
                     selection = null
-                    delay(100L)
-                    toolbar()?.let { acc.clickNode(it) } == true
+                    if (!hudAlreadyHidden) {
+                        hideOverlaysForAction()
+                        overlaysHidden = true
+                        delay(50L)
+                    }
+                    var previousButton: android.view.accessibility.AccessibilityNodeInfo? = null
+                    val ready = OutcomeChecks.stable(true, attempts = 7, pause = { delay(70L) }) {
+                        if (!requestStillAllowsDelete()) {
+                            toolbarFailure = "The deletion request changed or expired."
+                            return@stable false
+                        }
+                        val current = selectedChat()
+                        val button = current?.button(label)
+                        toolbarFailure = when {
+                            current == null -> "The original message selection could not be verified."
+                            button == null -> "The selected message's Delete button did not become available."
+                            else -> "The Delete button did not settle after selection."
+                        }
+                        val same = button != null && button == previousButton
+                        previousButton = button
+                        same
+                    }
+                    val current = if (ready && requestStillAllowsDelete()) selectedChat() else null
+                    val button = current?.button(label)
+                    if (current != null && button != null && button == previousButton) {
+                        if (!reserveTap()) {
+                            toolbarFailure = "Delete was already attempted for this request."
+                            return@run false
+                        }
+                        matchesBefore = current.rows(ticket.bubble.text).size
+                        survivors = current.rowNodes(ticket.bubble.text) - ticket.row
+                        toolbarOpened = acc.activateDeleteControl(button, label)
+                        if (!toolbarOpened) toolbarFailure = "Android could not tap the verified Delete button."
+                    }
+                    toolbarOpened
                 },
                 read = ::dialog,
                 clickLocal = { matched ->
+                    dialogVerified = true
                     val current = active()
                     val approval = LocalDeleteApproval(matched.owner, matched.window, matched.signature, ticket.expires)
-                    current != null && approval.covers("delete for me", current.owner, current.window,
+                    requestStillAllowsDelete() && current != null &&
+                        approval.covers("delete for me", current.owner, current.window,
                         acc.screenSignature(), SystemClock.elapsedRealtime()) &&
-                        current.button("delete for me")?.let { acc.clickNode(it) } == true
+                        current.button("delete for me")?.let { acc.activateDeleteControl(it, "delete for me") } == true
                 },
                 pause = { delay(150L) }
             )
         } finally {
             selection = null
+            if (overlaysHidden) restoreOverlaysAfterAction()
         }
-        return denied ?: if (done) ActionResult(true,
-            "Delete and Delete for me both tapped once. No further taps or approval. Verify the message in the chat before reporting success.")
-        else ActionResult(false, "Local deletion could not be safely completed. Stop. Do not retry or tap another deletion button.")
+        denied?.let { return it }
+        if (!done) {
+            val reason = when {
+                !toolbarOpened -> toolbarFailure
+                !dialogVerified -> "Delete opened, but no stable Delete for me option was found."
+                else -> "Delete for me could not be confirmed or activated."
+            }
+            Log.i(TAG, "WhatsApp local delete stopped: " + when {
+                !toolbarOpened -> "toolbar action failed"
+                !dialogVerified -> "local dialog missing"
+                else -> "local dialog action failed"
+            })
+            return ActionResult(false, "$reason Stop and inspect. Do not retry.", uncertain = toolbarOpened)
+        }
+        val removed = OutcomeChecks.stable(true, attempts = 12) {
+            val current = active()
+            current != null && current.window == ticket.window && ChatChecks.localDeleteVerified(
+                matchesBefore, current.rows(ticket.bubble.text).size, current.hasChatComposer, current.hasDelete,
+                remainingRowsMatch = current.rowNodes(ticket.bubble.text) == survivors,
+            )
+        }
+        return if (removed) ActionResult(true, "Verified the selected message disappeared after Delete for me.", verified = true)
+        else ActionResult(true, "Delete for me was tapped once. Check the exact message before reporting deletion. Do not retry.",
+            uncertain = true)
     }
+
+    private fun directChatStillAllowed(request: String, history: GestureHistory) =
+        !voiceStopped && !stopping && history === gestures && requests.text == request &&
+            requests.isActive(SystemClock.elapsedRealtime()) &&
+            !AppSettings.confirmChat(this) && !audioUntrusted()
 
     private data class Attachment(val target: DocumentTarget, val expires: Long)
     private var attachment: Attachment? = null
@@ -1049,11 +1563,10 @@ class VoiceAgentService : Service(), LiveListener {
         val before = preview()
             ?: return ActionResult(false, "Cannot verify one matching file and recipient in a caption-free WhatsApp preview. Nothing sent. Ask the user to check.")
         val signature = acc.screenSignature()
-        val overlay = confirmOverlay ?: return ActionResult(false, "Enable floating controls to confirm the attachment.")
         SessionBus.setStatus("Review the file and recipient")
         val detail = "Send “${target.filename}” to “${target.recipient}” on WhatsApp?"
-        when (review(overlay, acc, "Send document?", detail, signature)) {
-            ReviewResult.CANCELLED -> return ActionResult(false, "User cancelled. Stop without retrying.")
+        when (review(acc, detail, signature)) {
+            ReviewResult.CANCELLED -> return ActionResult(false, "No voice confirmation. Stop without retrying.")
             ReviewResult.CHANGED -> return ActionResult(false, "Preview changed. Nothing sent.")
             ReviewResult.ALLOWED -> Unit
         }
@@ -1071,36 +1584,51 @@ class VoiceAgentService : Service(), LiveListener {
         label: String,
         acc: GlidewishAccessibilityService,
         resolved: ResolvedTarget? = null,
+        pendingSend: ChatChecks.PendingSend? = null,
     ): ActionResult {
         val screen = acc.chatScreen()
-            ?: return if (resolved != null) acc.tapResolved(resolved)
+            ?: return if (resolved != null && !RiskyActions.isRisky(label)) acc.tapResolved(resolved)
             else ActionResult(false, "Active window unavailable")
+        if (pendingSend != null && (!pendingSend.matches(
+                screen.owner, screen.window, screen.draft,
+                resolved?.clickable?.let { it == screen.button(label) } == true,
+            ) || (pendingSend.header != null && pendingSend.header != screen.conversationHeader) ||
+                pendingSend.quote != screen.signalQuote()))
+            return ActionResult(false, "Chat, draft, quote or Send control changed. No message sent.", 0L)
         val send = label == "send" || label == "send message"
         val delete = label.startsWith("delete")
         val ticket = selection
         if (!screen.whatsapp && !(send && screen.messageField) && !(delete && ticket != null)) {
             return if (resolved != null) acc.tapResolved(resolved)
-            else acc.tapText(label)
+            else ActionResult(false, "No unique visible target. Inspect controls.")
         }
         if (screen.whatsapp && !send && !delete && Regex("""\b(send|delete)\b""").containsMatchIn(label)) {
             return ActionResult(false, "Inspect the exact Send or Delete control. No fuzzy matching.")
         }
         if (!send && !delete) {
             return if (resolved != null) acc.tapResolved(resolved)
-            else acc.tapText(label)
+            else ActionResult(false, "No unique visible target. Inspect controls.")
         }
         val button = screen.button(label) ?: return ActionResult(false, "No unique enabled exact button. Stop.")
         if (send) {
-            val draft = screen.draft?.takeIf { it.isNotBlank() }
+            val target = pendingSend
                 ?: return ActionResult(false, "Cannot verify a single nonempty draft. Do not send.")
+            val draft = target.draft
             val before = screen.rows(draft)
-            if (!acc.clickNode(button)) return ActionResult(false, "Send button rejected click.")
-            delay(700)
-            val after = if (screenIsHidden()) null else acc.chatScreen()
-            val appeared = after != null && after.owner == screen.owner && after.window == screen.window &&
-                ChatChecks.appeared(draft, after.draft, before, after.rows(draft))
-            return if (appeared) ActionResult(true, "Draft cleared and one additional matching bubble appeared. Check outgoing status. Delivery unknown.")
-                else ActionResult(false, "Send tapped once. Sending unverified. Do not retry. Inspect the conversation.")
+            if (button != resolved?.clickable || !acc.activateButton(button, label))
+                return ActionResult(false, "Send control unavailable or rejected. Do not repeat.")
+            val appeared = OutcomeChecks.stable(true, attempts = 16) {
+                val after = if (screenIsHidden()) null else acc.chatScreen()
+                after != null && after.owner == screen.owner && after.window == screen.window &&
+                    ChatChecks.appeared(draft, after.draft, before, after.rows(draft)) &&
+                    (target.quote == null || (after.signalQuote() == null && after.signalSentWithQuote(draft, target.quote)))
+            }
+            if (appeared && target.quote != null) {
+                gestures.finishQuotedReply()
+                return ActionResult(true, "Verified the outgoing reply contains the requested quote. Delivery unknown.", verified = true)
+            }
+            return if (appeared) ActionResult(true, "Draft cleared and one additional matching bubble appeared. Delivery unknown.", verified = true)
+                else ActionResult(false, "Send tapped once. Sending unverified. Do not retry.", uncertain = true)
         }
         selection = null
         if (ticket == null || ticket.owner != screen.owner || ticket.window != screen.window ||
@@ -1108,7 +1636,8 @@ class VoiceAgentService : Service(), LiveListener {
             (!ticket.dialog && !screen.verified(ticket.bubble))) {
             return ActionResult(false, "No current verified message selection. No deletion attempted.")
         }
-        if (!acc.clickNode(button)) return ActionResult(false, "Delete button rejected click.")
+        if (button != resolved?.clickable || !acc.activateButton(button, label))
+            return ActionResult(false, "Delete control unavailable or rejected.")
         delay(550)
         val next = if (screenIsHidden()) null else acc.chatScreen()
         if (!ticket.dialog && next != null && next.owner == ticket.owner && next.hasDelete &&
@@ -1120,10 +1649,33 @@ class VoiceAgentService : Service(), LiveListener {
         return ActionResult(false, "Delete control activated once. Deletion unverified. Inspect timestamp and neighboring messages with get_ui_tree. Never retry.")
     }
 
+    private suspend fun quoteSignalMessage(call: ToolCall, acc: GlidewishAccessibilityService): ActionResult {
+        val history = gestures
+        val chat = acc.chatScreen()?.takeIf { it.signal && it.textChat }
+            ?: return ActionResult(false, "Open the intended Signal text chat before quoting a message.")
+        val text = call.args.optString("text")
+        val order = call.args.optString("order").uppercase(Locale.ROOT)
+        if (order != "UNIQUE" && !ChatChecks.consistentOrder(requests.text, order))
+            return ActionResult(false, "The quoted message order conflicts with the request.")
+        val (_, row) = chat.signalMessage(text, order)
+            ?: return ActionResult(false, "Could not identify one exact visible Signal message to quote. No reply sent.")
+        if (chat.signalQuote() != text && !acc.swipeSignalReply(text, order, row))
+            return ActionResult(false, "Could not swipe the verified Signal message. No reply sent.")
+        val expected = ChatChecks.VerifiedQuote(chat.owner, chat.window, text)
+        val attached = OutcomeChecks.stable(true, attempts = 8) {
+            val current = if (screenIsHidden()) null else acc.chatScreen()
+            history === gestures && current != null && expected.matches(current.owner, current.window, current.signalQuote())
+        }
+        if (!attached) return ActionResult(false, "Could not verify the original message in Signal's quote preview. Do not send a plain reply.")
+        history.quote = expected
+        return ActionResult(true, "Verified the exact Signal quote is attached. Now type the reply, then tap Send.", verified = true)
+    }
+
     private data class GateCheck(
         val call: GateCall,
         val target: GateTarget,
         val resolved: ResolvedTarget? = null,
+        val editor: FieldState? = null,
     )
 
     private fun buildGateCall(call: ToolCall): GateCall {
@@ -1157,6 +1709,14 @@ class VoiceAgentService : Service(), LiveListener {
         acc: GlidewishAccessibilityService,
         blockedApps: Set<String>,
     ): GateCheck {
+        if (call.name == "type_text") {
+            acc.keypad()?.let { pad ->
+                return GateCheck(gc, GateTarget(
+                    packageName = pad.owner, appLabel = acc.appLabel(pad.owner),
+                    detail = "calculator formula", key = "formula~${pad.owner}~${pad.window}~${pad.formula}"
+                ))
+            }
+        }
         val topPkg = try {
             acc.topPackageName()
         } catch (_: Exception) {
@@ -1165,6 +1725,7 @@ class VoiceAgentService : Service(), LiveListener {
         val x = call.numberArg("x")
         val y = call.numberArg("y")
         var resolved: ResolvedTarget? = null
+        var editor: FieldState? = null
         val target = when (call.name) {
             "tap", "double_tap", "long_press" -> {
                 if (x != null && y != null) resolved = acc.resolvePointTarget(x, y, blockedApps)
@@ -1193,8 +1754,11 @@ class VoiceAgentService : Service(), LiveListener {
                     partialRisky = resolved?.partialRisky == true,
                 )
             }
+            "delete_message", "delete_messages", "delete_my_messages_today" -> GateTarget(
+                packageName = topPkg, appLabel = acc.appLabel(topPkg), labels = listOf("delete"),
+            )
             "swipe" -> {
-                resolved = acc.resolvePointTarget(gc.x1, gc.y1, blockedApps)
+                resolved = acc.resolvePointTarget(gc.x1, gc.y1, blockedApps, adjust = false)
                 val pkg = resolved?.packageName?.takeIf { it.isNotEmpty() } ?: topPkg
                 val startLabels = resolved?.labels.orEmpty()
                 GateTarget(
@@ -1228,14 +1792,15 @@ class VoiceAgentService : Service(), LiveListener {
                     key = toggle?.key.orEmpty(),
                 )
             }
-            "type_text", "press_key" -> {
-                val field: FieldState? = if (call.name == "type_text" || gc.isEnter) {
+            "type_text", "clear_text", "press_key" -> {
+                val field: FieldState? = if (call.name != "press_key" || gc.isEnter) {
                     try {
                         acc.fieldState()
                     } catch (_: Exception) {
                         null
                     }
                 } else null
+                editor = field
                 val pkg = field?.packageName?.takeIf { it.isNotEmpty() } ?: topPkg
                 GateTarget(
                     packageName = pkg,
@@ -1261,7 +1826,7 @@ class VoiceAgentService : Service(), LiveListener {
             )
             else -> GateTarget(packageName = topPkg, appLabel = acc.appLabel(topPkg))
         }
-        return GateCheck(gc, target, resolved)
+        return GateCheck(gc, target, resolved, editor)
     }
 
     /** Speaker-only media could be an attacker's audio (H3). Headphones make it personal. */
@@ -1283,7 +1848,7 @@ class VoiceAgentService : Service(), LiveListener {
         }
     }
 
-    /** Shows the local confirmation overlay for a gate CONFIRM verdict and verifies the target. */
+    /** Asks for voice confirmation for a gate CONFIRM verdict and verifies the target. */
     private suspend fun confirmGate(
         acc: GlidewishAccessibilityService,
         call: ToolCall,
@@ -1292,20 +1857,14 @@ class VoiceAgentService : Service(), LiveListener {
         blockedApps: Set<String>,
         prompt: String,
     ): Pair<ActionResult?, ResolvedTarget?> {
-        val overlay = confirmOverlay
-            ?: return ActionResult(
-                false,
-                "Confirmation is required, but the safety overlay permission is not granted. Ask the user to allow \"Display over other apps\" in Glidewish.",
-                0L
-            ) to null
         val foreground = acc.foregroundSummary()
         val signature = acc.screenSignature()
         SessionBus.setStatus("Waiting for your confirmation…")
         SessionBus.log("Confirm action: ${call.name} ${target.promptLabel(gc.text).take(48)}")
-        when (review(overlay, acc, "Confirm action", prompt, signature)) {
+        when (review(acc, prompt, signature)) {
             ReviewResult.CANCELLED -> {
                 SessionBus.log("Cancelled action: ${call.name}")
-                return ActionResult(false, "The user cancelled the action. Do not retry unless they ask.", 0L) to null
+                return ActionResult(false, "Voice confirmation was cancelled or unavailable. No action taken. Wait for a new request.", 0L) to null
             }
             ReviewResult.CHANGED -> return ActionResult(
                 false,
@@ -1330,7 +1889,69 @@ class VoiceAgentService : Service(), LiveListener {
         return null to fresh.resolved
     }
 
-    private suspend fun executeTool(call: ToolCall): ActionResult {
+    private data class CalculatorInput(val pad: GlidewishAccessibilityService.Keypad, val buttonId: String?)
+
+    private suspend fun enterCalculation(
+        task: Calculation, initial: GlidewishAccessibilityService.Keypad,
+        acc: GlidewishAccessibilityService, request: String
+    ): ActionResult {
+        fun stop(reason: String) = ActionResult(false, "$reason Stop. Do not retry or clear the calculator.", 0L)
+        var pad = initial
+        var expected = Calculation.normalizeDisplay(pad.formula)
+        var justCleared = false
+        var useDigitKeys = false
+        val start = gestures
+        for (step in 0..task.expression.length + 1) {
+            if (start !== gestures || request != requests.text || screenIsHidden()) return stop("Request or screen changed.")
+            if (expected == "0") expected = ""
+            val next = task.nextInput(expected, step == 0 || justCleared, step == 0 && Regex("""(?i)\bclear\b""").containsMatchIn(request))
+                ?: return stop("Unexpected calculator entry.")
+            val number = next.all { it.isDigit() }
+            var applied = if (number && !useDigitKeys) {
+                executeTool(ToolCall("", "type_text", JSONObject().put("text", next)), CalculatorInput(pad, null))
+            } else null
+            if (applied?.keypadFallback == true) {
+                delay(350)
+                if (start !== gestures || request != requests.text || screenIsHidden() || acc.keypad() != pad)
+                    return stop("Calculator changed after paste refusal.")
+                useDigitKeys = true
+                applied = null
+            }
+            val key = if (number && useDigitKeys) next.take(1) else next
+            if (applied == null) {
+                val (id, label) = pad.buttons[key] ?: return stop("Key unavailable.")
+                applied = executeTool(ToolCall("", "tap_text", JSONObject().put("text", label)), CalculatorInput(pad, id))
+            }
+            if (!applied.ok) return stop("Calculator input was not confirmed.")
+            justCleared = key == "clear"
+            expected = when (key) {
+                "clear" -> ""
+                "=" -> task.answer
+                else -> expected + key
+            }
+            var confirmed = false
+            for (attempt in 0..9) {
+                delay(if (attempt == 0) 240L else 100L)
+                if (stopping || voiceStopped || start !== gestures || request != requests.text || screenIsHidden())
+                    return stop("Interrupted.")
+                val updated = acc.keypad() ?: continue
+                if (updated.owner != initial.owner || updated.window != initial.window) return stop("Window changed.")
+                val display = Calculation.normalizeDisplay(updated.formula)
+                if (display == expected || (key == "clear" && display == "0") ||
+                    (key == "=" && display == task.expression && updated.result.removePrefix("=") == task.answer)) {
+                    pad = updated
+                    confirmed = true
+                    break
+                }
+            }
+            if (!confirmed) return stop("Display did not verify step $step.")
+            if (key == "=") return ActionResult(true, "Calculator display verified: ${task.answer}. Finished. Do not repeat.", 200L, verified = true)
+        }
+        return stop("Step limit.")
+    }
+
+    private suspend fun executeTool(call: ToolCall, required: CalculatorInput? = null): ActionResult {
+        if (!input.acceptsTools) return ActionResult(false, "The user has control. Wait for a new request.", 0L)
         val acc = GlidewishAccessibilityService.instance
             ?: return ActionResult(false, "The Glidewish accessibility service is not running", 0L)
         val readOnlyTool = call.name == "wait" || call.name == "get_ui_tree"
@@ -1349,6 +1970,13 @@ class VoiceAgentService : Service(), LiveListener {
                 SessionBus.log("Blocked: no active user request (${call.name})")
                 return ActionResult(false, "Blocked: there is no active user request. Wait for the user's instruction.", 0L)
             }
+        }
+        val history = gestures
+        if (!readOnlyTool && history.blocks(null)) {
+            return ActionResult(false, "Previous state unconfirmed. Wait for a new user request.", 0L)
+        }
+        if (!readOnlyTool && history.replayDetected) {
+            return ActionResult(false, "Repeated sequence stopped. Inspect the result and wait for a new user instruction.", 0L)
         }
         val activeNow = SystemClock.elapsedRealtime()
         if (requests.isActive(activeNow)) requests.touch(activeNow)
@@ -1384,6 +2012,50 @@ class VoiceAgentService : Service(), LiveListener {
                 0L
             )
         }
+        if (call.name in POSITION_TOOLS) {
+            val baseline = coordinateFrameBaseline
+            if (baseline != null) {
+                val fresh = withTimeoutOrNull(MAX_FRESH_FRAME_WAIT_MS) {
+                    while (queuedFrame <= baseline && input.acceptsTools && !screenIsHidden()) {
+                        screenCapture?.requestFrame()
+                        delay(FRAME_POLL_MS)
+                    }
+                    queuedFrame > baseline
+                } == true
+                if (!fresh || !input.acceptsTools || screenIsHidden())
+                    return ActionResult(false, "No fresh safe screenshot for those coordinates. Inspect the UI tree or use an exact label.", 0L)
+                coordinateFrameBaseline = null
+            }
+        }
+        if (required == null && !readOnlyTool) {
+            calculationStatus?.let {
+                return ActionResult(false, "No further input sent. ${it.message}", 0L, expectScreenChange = false)
+            }
+            if (call.name == "press_key" && Calculation.blocksNavigation(policyRequest, call.args.optString("key"))) {
+                return ActionResult(false, "Stay on the calculator. Inspect the keypad and continue from the visible expression. Do not reopen or clear.", 0L)
+            }
+            if (Calculation.keypadAction(call.name)) {
+                val task = Calculation.parse(policyRequest)
+                val math = Calculation.isArithmetic(policyRequest)
+                val pkg = acc.rootInActiveWindow?.packageName?.toString() ?: acc.topPackageName()
+                val calculatorApp = pkg.contains("calculator", true) || acc.appLabel(pkg).equals("Calculator", true)
+                val pad = if (math || calculatorApp) acc.keypad() else null
+                val calculatorRequest = policyRequest.contains("calculator", true) && math
+                val calculatorInput = (calculatorApp || pad != null) && math
+                if ((task != null || calculatorInput || calculatorRequest) && (task == null || pad == null)) {
+                    Log.i(TAG, "Calculation paused. Parsed=${task != null} keypad=${pad != null}")
+                    val paused = ActionResult(false, "Could not verify the request and keypad together. No input. Stop and ask for a fresh calculation.", 0L)
+                    calculationStatus = paused
+                    return paused
+                }
+                if (task != null && pad != null) {
+                    calculationStatus = ActionResult(false, "Calculation interrupted. Wait for a new request.", 0L)
+                    val result = enterCalculation(task, pad, acc, policyRequest)
+                    if (history === gestures) calculationStatus = result
+                    return result
+                }
+            }
+        }
         if (call.name in setOf("swipe", "scroll", "scroll_to", "long_press", "double_tap", "pinch") &&
             (acc.isRecentsVisible() || Regex("""(?i)\b(close|dismiss|remove)\b.*\b(background|recents|recent apps)\b""").containsMatchIn(currentUserRequest))) {
             return ActionResult(false, "Use close_recent_task for each requested app. Manual Recents gestures blocked.")
@@ -1407,11 +2079,45 @@ class VoiceAgentService : Service(), LiveListener {
 
         // Central Kotlin security gate: every tool call is checked locally against what it
         // would really act on. Prompt wording alone can never bypass this.
+        val continueLocalDelete = call.name == "tap_text" && ChatChecks.localDeleteLabel(label) &&
+            !AppSettings.confirmChat(this) && grant == null && selection?.dialog == false &&
+            call.args.optString("delete_scope").lowercase() in setOf("", "me") &&
+            !policyRequest.contains("for everyone", true) && acc.chatScreen()?.whatsapp == true
+        val localDelete = call.name in setOf("delete_message", "delete_messages") || continueLocalDelete
         val gateLabel = label
+        var directChat = false
+        var pendingSend: ChatChecks.PendingSend? = null
         var gateResolved: ResolvedTarget? = null
         val gateBlockedApps = AppSettings.blockedApps(this)
-        val gateCall = buildGateCall(call)
-        val gateCheck = if (readOnlyTool) null else resolveGate(call, gateCall, acc, gateBlockedApps)
+        // A verified local-delete intent resolves inside its own flow. The generic tap
+        // search can disqualify the toolbar before that flow even sees the selection.
+        val gateTool = if (continueLocalDelete) call.copy(name = "delete_message") else call
+        val gateCall = buildGateCall(gateTool)
+        val gateCheck = if (readOnlyTool) null else resolveGate(gateTool, gateCall, acc, gateBlockedApps)
+        if (required != null && (gateCheck?.resolved?.clickable?.viewIdResourceName != required.buttonId ||
+                gateCheck?.target?.packageName != required.pad.owner || acc.keypad() != required.pad))
+            return ActionResult(false, "Calculator key changed.")
+        if (call.name in setOf("tap", "tap_text", "double_tap", "long_press") &&
+            gateCheck?.resolved?.let { ChatChecks.actionName(it.matchedLabel) in setOf("send", "delete") } == true &&
+            (call.name != "tap_text" || !ChatChecks.sameButton(label, gateCheck.resolved.matchedLabel)) &&
+            acc.chatScreen()?.let { it.whatsapp || it.messageField } == true)
+            return ActionResult(false, "Use tap_text with the exact chat action. No input sent.", 0L)
+        if (!localDelete && call.name in setOf("tap", "tap_text", "long_press", "double_tap") &&
+            (gateCheck?.resolved?.ambiguous == true ||
+                (gateCheck?.resolved == null && call.name == "tap_text" && RiskyActions.isRisky(label)))) {
+            return ActionResult(false, "Missing or ambiguous control. Inspect the latest screen and choose a unique visible target.", 0L)
+        }
+        val tapIdentity = gateCheck?.resolved?.takeIf {
+            required == null && grant == null && call.name in setOf("tap", "tap_text", "long_press", "double_tap")
+        }?.let {
+            val kind = if (call.name == "tap_text") "tap" else call.name
+            val control = it.clickable
+            val location = if (control != null) "${control.windowId}/${control.hashCode()}" else "${it.tapX}/${it.tapY}"
+            "$kind/${it.packageName}/$location"
+        }
+        if (!readOnlyTool && history.blocks(tapIdentity)) {
+            return ActionResult(false, "This input was already dispatched with an unknown result. Inspect without repeating.", 0L)
+        }
         val gateOwn = gateCheck != null && acc.ownAppInFront() && ToolGate.isOwnGesture(gateCall)
         val gateTarget = gateCheck?.let {
             if (gateOwn) it.target.copy(packageName = acc.packageName, appLabel = "Glidewish") else it.target
@@ -1421,13 +2127,11 @@ class VoiceAgentService : Service(), LiveListener {
         } else false
         if (gateCheck != null && gateTarget != null) {
             val untrustedAudio = audioUntrusted()
-            val confirmRisky = AppSettings.confirmRiskyActions(this)
             val verdict = ToolGate.verdict(
                 gateCall, gateTarget, policyRequest, acc.packageName,
                 audioUntrusted = untrustedAudio,
                 overActionLimit = gateLimitHit,
                 userBlocked = gateBlockedApps,
-                confirmRiskyEnabled = confirmRisky,
             )
             if (verdict == Verdict.BLOCK) {
                 SessionBus.log("Blocked unsafe ${call.name}")
@@ -1437,8 +2141,61 @@ class VoiceAgentService : Service(), LiveListener {
                     0L
                 )
             }
+            if (call.name == "delete_my_messages_today") {
+                return deleteMyMessagesToday(
+                    call, acc, policyRequest, history, untrustedAudio || gateLimitHit || attachment != null,
+                )
+            }
+            if (localDelete) {
+                return deleteMessage(call, acc, policyRequest, history,
+                    extraRisk = untrustedAudio || gateLimitHit || attachment != null,
+                    continueSelection = continueLocalDelete)
+            }
             gateResolved = gateCheck.resolved
-            if (verdict == Verdict.CONFIRM) {
+            // Validate before requesting approval. Keep this attempt consumed even if
+            // the review is cancelled, the screen changes or the app rejects the input.
+            val chatAction = ChatChecks.actionName(gateLabel)
+            if (call.name == "tap_text" && chatAction in setOf("send", "delete") && grant?.label != gateLabel) {
+                val chat = acc.chatScreen() ?: return ActionResult(false, "Active screen unavailable.", 0L)
+                if (chat.whatsapp || (chatAction == "send" && chat.messageField)) {
+                    val button = chat.button(gateLabel)
+                    if (button == null || button != gateResolved?.clickable || chat.owner != gateResolved.packageName)
+                        return ActionResult(false, "Cannot verify a unique chat control. No action taken.", 0L)
+                    if (chatAction == "send" && attachment == null) {
+                        val draft = chat.draft?.takeIf { it.isNotBlank() }
+                            ?: return ActionResult(false, "No verified draft. Nothing sent.", 0L)
+                        val quote = chat.signalQuote()
+                        if (chat.signal && ChatConfirmation.needsQuotedReply(policyRequest) && !history.quotedReplySent &&
+                            history.quote?.matches(chat.owner, chat.window, quote) != true)
+                            return ActionResult(false, "No verified quote attached. Use quote_message for the requested Signal message before sending.", 0L,
+                                expectScreenChange = false)
+                        pendingSend = ChatChecks.PendingSend(chat.owner, chat.window, draft, chat.conversationHeader, quote)
+                    }
+                    if (chatAction == "delete" && selection?.let {
+                            it.owner == chat.owner && it.window == chat.window &&
+                                (it.dialog || chat.stillSelected(it.bubble.text, it.row))
+                        } != true) return ActionResult(false, "Selection changed. Nothing deleted.", 0L)
+                    val localDelete = chat.whatsapp && selection?.dialog == false &&
+                        call.args.optString("delete_scope").lowercase() in setOf("", "me")
+                    directChat = ChatConfirmation.direct(
+                        policyRequest, chatAction,
+                        textChat = pendingSend != null && chat.textChat,
+                        localDelete = localDelete,
+                        enabled = AppSettings.confirmChat(this),
+                        extraRisk = untrustedAudio || gateLimitHit ||
+                            !requests.isActive(SystemClock.elapsedRealtime()) || attachment != null,
+                    )
+                    val sendTarget = pendingSend
+                    if (sendTarget != null && chat.textChat) {
+                        if (!history.beginTextSend(sendTarget, policyRequest))
+                            return ActionResult(false, "This draft was already attempted or another distinct message was not requested. No message sent.", 0L,
+                                expectScreenChange = false)
+                    } else if (!history.beginChatAction(chat.owner, gateLabel)) {
+                        return ActionResult(false, "Already attempted this chat action. Do not retry. Wait for a new user request.", 0L)
+                    }
+                }
+            }
+            if (!directChat && (verdict == Verdict.CONFIRM || pendingSend != null)) {
                 val chatNow = try {
                     acc.chatScreen()
                 } catch (_: Exception) {
@@ -1451,7 +2208,7 @@ class VoiceAgentService : Service(), LiveListener {
                 val everyone = call.args.optString("delete_scope").equals("everyone", true) ||
                     policyRequest.contains("for everyone", true)
                 val willDeleteForMe = call.name == "tap_text" && gateLabel.startsWith("delete") &&
-                    chatNow?.whatsapp == true && ticketNow != null && confirmRisky && !ticketNow.dialog &&
+                    chatNow?.whatsapp == true && ticketNow != null && !ticketNow.dialog &&
                     !everyone && gateLabel in setOf("delete", "delete message", "delete messages")
                 val pendingGrant = grant != null && call.name == "tap_text" && grant.label == gateLabel
                 // These specialized flows show their own, more detailed approval prompt.
@@ -1481,7 +2238,6 @@ class VoiceAgentService : Service(), LiveListener {
         val sensitive = call.name == "tap_text" && RiskyActions.isRisky(label)
         val signature = if (sensitive) acc.screenSignature() else null
         val ticket = selection
-        val requireConfirmation = AppSettings.confirmRiskyActions(this)
         if (grant != null && grant.label == label && signature != null) {
             val dialog = acc.chatScreen()
             val button = dialog?.button(label)
@@ -1491,13 +2247,13 @@ class VoiceAgentService : Service(), LiveListener {
                 return ActionResult(false, "Confirmation no longer matches. Stop and inspect.")
             return ActionResult(true, "Approved final button activated once. Verify outcome. Never repeat.")
         }
-        val prior = if (requireConfirmation && sensitive) acc.chatScreen() else null
+        val prior = if (sensitive && !directChat) acc.chatScreen() else null
         val priorLabels = prior?.contextLabels().orEmpty()
         if (ticket != null && label.startsWith("delete") && acc.chatScreen()?.whatsapp == true) {
             val everyone = call.args.optString("delete_scope").equals("everyone", true) ||
                 request.contains("for everyone", true)
-            if (requireConfirmation && !ticket.dialog && !everyone && label in setOf("delete", "delete message", "delete messages")) {
-                return deleteForMe(call, acc, ticket, label)
+            if (!ticket.dialog && !everyone && label in setOf("delete", "delete message", "delete messages")) {
+                return deleteForMe(call, acc, ticket, label, directChat, policyRequest, history)
             }
         }
         // Risky taps are confirmed once by the central gate above; dialog grants and local
@@ -1524,7 +2280,14 @@ class VoiceAgentService : Service(), LiveListener {
             if (screenIsHidden() && isBlockedOnPrivateScreen(call)) {
                 return ActionResult(false, "The screen became private before the action.", 0L)
             }
-            if (signature != null && signature != acc.screenSignature()) {
+            if (directChat && (!directChatStillAllowed(policyRequest, history) ||
+                    acc.chatScreen()?.textChat != true)) {
+                return ActionResult(false, "Chat request or settings changed. No message sent.", 0L)
+            }
+            // Hiding the HUD is our own action; do not treat its transient window effects as an
+            // app screen change. Direct chat actions have no approval wait, so skip the stale
+            // pre-hide baseline (the target itself is re-resolved just below).
+            if (!directChat && signature != null && signature != acc.screenSignature()) {
                 return ActionResult(false, "Screen changed before action. Stop and inspect.", 0L)
             }
             if (gateCheck != null && gateTarget != null && gateTarget.key.isNotEmpty() &&
@@ -1536,6 +2299,20 @@ class VoiceAgentService : Service(), LiveListener {
                 }
                 if (recheck.resolved != null) gateResolved = recheck.resolved
             }
+            if (required != null && (history !== gestures || requests.text != policyRequest ||
+                    gateResolved?.clickable?.viewIdResourceName != required.buttonId || acc.keypad() != required.pad))
+                return ActionResult(false, "Calculator changed before input.")
+            val hold = gateResolved?.takeIf { call.name == "long_press" }?.let {
+                HoldTarget(it.packageName, it.matchedLabel.trim(), it.point.first, it.point.second)
+            }
+            if (hold != null && history.blockHold(hold)) {
+                return ActionResult(false, "Already held this control during this request. Do not replay the sequence. Check the current screen and report progress.", 0L)
+            }
+            val scrollApp = if (call.name in SCROLL_TOOLS) acc.topPackageName() else null
+            val checkable = gateResolved?.clickable?.takeIf {
+                required == null && call.name in setOf("tap", "tap_text") && it.isCheckable
+            }
+            val wasChecked = checkable?.checkedOnDevice()
             val outcome = when (call.name) {
                 "point_at" -> {
                     val x = call.numberArg("x")
@@ -1546,13 +2323,14 @@ class VoiceAgentService : Service(), LiveListener {
                 }
                 "choose_document" -> chooseDocument(call, acc)
                 "select_message" -> selectMessage(call, acc)
+                "quote_message" -> quoteSignalMessage(call, acc)
                 "tap" -> {
                     val x = call.numberArg("x")
                     val y = call.numberArg("y")
                     if (x == null || y == null) ActionResult(false, "tap needs numeric x and y", 0L)
                     else if (acc.chatScreen()?.let { it.whatsapp || it.messageField } == true && RiskyActions.isRisky(acc.labelAtNormalized(x, y).orEmpty()))
                         ActionResult(false, "Use tap_text with the exact visible button after approval.")
-                    else acc.tapNormalized(x, y)
+                    else gateResolved?.let { acc.tapResolved(it) } ?: ActionResult(false, "Target unavailable")
                 }
 
                 "long_press" -> {
@@ -1561,14 +2339,15 @@ class VoiceAgentService : Service(), LiveListener {
                     if (x == null || y == null) ActionResult(false, "long_press needs numeric x and y", 0L)
                     else if (acc.chatScreen()?.whatsapp == true)
                         ActionResult(false, "Use select_message with exact bubble text and order. Do not guess coordinates.")
-                    else acc.longPressNormalized(x, y, call.numberArg("duration_ms")?.toLong() ?: 600L)
+                    else gateResolved?.let { acc.longPressResolved(it, call.numberArg("duration_ms")?.toLong() ?: 600L) }
+                        ?: ActionResult(false, "Target unavailable")
                 }
 
                 "double_tap" -> {
                     val x = call.numberArg("x")
                     val y = call.numberArg("y")
                     if (x == null || y == null) ActionResult(false, "double_tap needs numeric x and y", 0L)
-                    else acc.doubleTapNormalized(x, y)
+                    else gateResolved?.let { acc.doubleTapResolved(it) } ?: ActionResult(false, "Target unavailable")
                 }
 
                 "pinch" -> {
@@ -1607,7 +2386,7 @@ class VoiceAgentService : Service(), LiveListener {
                     scrollToEdge(acc, edge)
                 }
 
-                "tap_text" -> chatTap(label, acc, gateResolved)
+                "tap_text" -> chatTap(label, acc, gateResolved, pendingSend)
 
                 "set_toggle" -> {
                     val name = call.args.optString("name", "").trim()
@@ -1621,9 +2400,13 @@ class VoiceAgentService : Service(), LiveListener {
                     }
                 }
 
-                "type_text" -> acc.typeText(call.args.optString("text", ""))
+                "type_text" -> when {
+                    required != null -> acc.enterOperand(required.pad, call.args.optString("text"))
+                    acc.keypad() != null -> ActionResult(false, "No verified arithmetic request. Stop and ask for the calculation.", 0L)
+                    else -> acc.replaceText(gateCheck?.editor, call.args.optString("text", ""), clear = false)
+                }
 
-                "clear_text" -> acc.clearText()
+                "clear_text" -> acc.replaceText(gateCheck?.editor, "", clear = true)
 
                 "press_key" -> {
                     val key = call.args.optString("key").trim()
@@ -1674,6 +2457,10 @@ class VoiceAgentService : Service(), LiveListener {
 
                 else -> ActionResult(false, "Unknown tool: ${call.name}", 0L)
             }
+            if (outcome.ok) {
+                if (hold != null) history.held(hold)
+                if (!scrollApp.isNullOrBlank()) history.scrolled(scrollApp)
+            }
             if (prior != null && outcome.ok && !(prior.whatsapp && label.startsWith("delete")) && prior.button(label) != null) {
                 delay(350L)
                 val dialog = if (screenIsHidden()) null else acc.chatScreen()
@@ -1687,7 +2474,17 @@ class VoiceAgentService : Service(), LiveListener {
                     }
                 }
             }
-            outcome
+            if (outcome.ok && checkable != null && wasChecked != null) {
+                val confirmed = OutcomeChecks.stable(!wasChecked) {
+                    if (screenIsHidden() || !checkable.refresh() || !checkable.isVisibleToUser ||
+                        !checkable.isCheckable || acc.rootInActiveWindow?.windowId != checkable.windowId) null
+                    else checkable.checkedOnDevice()
+                }
+                if (confirmed) return outcome.copy(verified = true, message = "Verified checked state: ${!wasChecked}.")
+                tapIdentity?.let(history::rememberUnverified)
+                return outcome.copy(ok = false, message = "Could not confirm this control's new state. Inspect without repeating.")
+            }
+            outcome.copy(tapIdentity = tapIdentity)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1710,7 +2507,7 @@ class VoiceAgentService : Service(), LiveListener {
     }
 
     private fun restoreOverlaysAfterAction() {
-        if (stopping) return
+        if (stopping || input.typing) return
         try {
             hud?.avoid(GlidewishAccessibilityService.instance?.recentTarget())
             hud?.show()
@@ -1719,7 +2516,8 @@ class VoiceAgentService : Service(), LiveListener {
     }
 
     private fun isBlockedOnPrivateScreen(call: ToolCall): Boolean = when (call.name) {
-        "tap", "choose_document", "select_message", "long_press", "double_tap", "pinch", "swipe", "scroll", "scroll_to",
+        "tap", "choose_document", "select_message", "quote_message", "delete_message", "delete_messages", "delete_my_messages_today",
+        "long_press", "double_tap", "pinch", "swipe", "scroll", "scroll_to",
         "tap_text", "set_toggle", "type_text", "clear_text", "get_ui_tree", "point_at", "close_recent_task" -> true
         "press_key" -> {
             val key = call.args.optString("key").trim().uppercase(Locale.ROOT)
@@ -1748,7 +2546,7 @@ class VoiceAgentService : Service(), LiveListener {
             "END" -> "LEFT"
             else -> return ActionResult(false, "Unknown edge: $edge", 150L)
         }
-        val limit = if (acc.hasScrollableContainer()) MAX_SCROLL_A11Y_STEPS else MAX_SCROLL_GESTURE_STEPS
+        val limit = if (acc.hasScrollableContainer(edge == "START" || edge == "END")) MAX_SCROLL_A11Y_STEPS else MAX_SCROLL_GESTURE_STEPS
         return scrollBatch(acc, direction, limit, edge)
     }
 
@@ -1764,7 +2562,7 @@ class VoiceAgentService : Service(), LiveListener {
             return FeedFrame(signature, current.loading)
         }
         var steps = 0
-        fun incomplete(reason: String) = ActionResult(steps > 0,
+        fun incomplete(reason: String) = ActionResult(false,
             "$reason. $steps accepted scroll input(s). Edge unverified. Inspect current content.", 320L)
         for (i in 0 until limit) {
             var before = sample() ?: return incomplete("Window unavailable or changed")
@@ -1773,7 +2571,7 @@ class VoiceAgentService : Service(), LiveListener {
                 before = sample() ?: return incomplete("Window unavailable or changed")
                 if (before.loading) return incomplete("Still loading")
             }
-            val accepted = if (edge != null && acc.hasScrollableContainer()) {
+            val accepted = if (edge != null && acc.hasScrollableContainer(edge == "START" || edge == "END")) {
                 acc.accessibilityScroll(edge == "BOTTOM" || edge == "END", edge == "START" || edge == "END")
             } else {
                 acc.scrollDirection(direction).ok
@@ -1792,15 +2590,51 @@ class VoiceAgentService : Service(), LiveListener {
     private enum class ReviewResult { CANCELLED, CHANGED, ALLOWED }
 
     private suspend fun review(
-        overlay: ConfirmOverlay, acc: GlidewishAccessibilityService,
-        title: String, detail: String, signature: String
+        acc: GlidewishAccessibilityService, detail: String, signature: String
     ): ReviewResult {
         val original = acc.chatScreen() ?: return ReviewResult.CHANGED
         if (signature == "no-root" || screenIsHidden()) return ReviewResult.CHANGED
         val id = sessionId
-        reviewing = true
+        val request = requests.text
+        val history = gestures
+        val capture = mic ?: return ReviewResult.CANCELLED
+        val prompt = VoiceApproval.prompt(request, detail)
+        if (prompt == null || !input.voice || reviewing) {
+            history.pauseForVerification()
+            return ReviewResult.CANCELLED
+        }
+        fun active() = !stopping && sessionId == id && history === gestures &&
+            requests.text == request && !voiceStopped && input.voice &&
+            GlidewishAccessibilityService.instance === acc && !screenIsHidden()
+        val ask = askReview ?: return ReviewResult.CANCELLED
+        val pending = PendingReview<ToolCall>(request)
+        pendingReview = pending
+        var approved = false
         try {
-            if (!overlay.confirm(title, detail)) return ReviewResult.CANCELLED
+            player?.interrupt()
+            capture.muted = true
+            resetTurnSpeechState()
+            synchronized(captionLock) { speaking = false }
+            SessionBus.setStatus("Waiting for voice confirmation")
+            ask(prompt, pending)
+            val response = withTimeoutOrNull(30_000L) { pending.resolution.await() }
+                ?: return ReviewResult.CANCELLED
+            val answer = response.call
+            pending.answered = true
+            if (answer != null) kotlin.coroutines.coroutineContext[Job]?.let { batches[it] = listOf(answer) }
+            updateMic()
+            // A negative resolve_approval is a veto. A conversational turn or a repeated
+            // Send request still needs an independent affirmative microphone transcript.
+            val agrees = answer == null || answer.isSendRequest() || answer.args.opt("approved") == true
+            if (!agrees) return ReviewResult.CANCELLED
+            // Input transcription can trail the model's tool call. Never trust the model alone.
+            withTimeoutOrNull(1200L) {
+                while (pending.lastTextAt == 0L || SystemClock.elapsedRealtime() - pending.lastTextAt < 220L) delay(40L)
+                true
+            } ?: return ReviewResult.CANCELLED
+            if (!active() || !pending.allows(agrees, SystemClock.elapsedRealtime())) return ReviewResult.CANCELLED
+            pending.confirmed = true
+            val repliedAt = SystemClock.elapsedRealtime()
             val restored = awaitReviewReturn {
                 if (stopping || sessionId != id || GlidewishAccessibilityService.instance !== acc)
                     return@awaitReviewReturn ReviewState.CHANGED
@@ -1813,14 +2647,30 @@ class VoiceAgentService : Service(), LiveListener {
                 when (acc.screenSignature()) {
                     "no-root" -> ReviewState.PENDING
                     signature -> ReviewState.MATCH
-                    else -> ReviewState.CHANGED
+                    // Require two exact matches after recognition, then a fresh target check.
+                    else -> if (SystemClock.elapsedRealtime() - repliedAt < 400L)
+                        ReviewState.PENDING else ReviewState.CHANGED
                 }
             }
-            if (restored) requests.touch(SystemClock.elapsedRealtime())
-            return if (restored) ReviewResult.ALLOWED else ReviewResult.CHANGED
+            if (!restored || !active() || audioUntrusted()) return ReviewResult.CHANGED
+            if (!pending.allows(agrees, SystemClock.elapsedRealtime())) return ReviewResult.CANCELLED
+            requests.touch(SystemClock.elapsedRealtime())
+            approved = true
+            return ReviewResult.ALLOWED
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return ReviewResult.CANCELLED
         } finally {
-            if (id == sessionId) {
-                reviewing = false
+            if (!approved) history.pauseForVerification()
+            if (id == sessionId && !stopping) {
+                pending.resolution.complete(null)
+                if (!pending.answered) {
+                    turnAwaitingReply = false
+                    requests.interrupt()
+                }
+                pendingReview = null
+                updateMic()
                 screenCapture?.requestFrame()
             }
         }
@@ -1837,12 +2687,6 @@ class VoiceAgentService : Service(), LiveListener {
             else -> ""
         }
         if (label.isEmpty() || !RiskyActions.isRisky(label)) return null
-        val overlay = confirmOverlay
-            ?: return ActionResult(
-                false,
-                "Confirmation is required for \"$label\", but the safety overlay permission is not granted. Ask the user to allow \"Display over other apps\" in Glidewish.",
-                0L
-            )
         val foreground = acc.foregroundSummary()
         val signature = acc.screenSignature()
         SessionBus.setStatus("Waiting for your confirmation…")
@@ -1852,10 +2696,10 @@ class VoiceAgentService : Service(), LiveListener {
         }.orEmpty()
         val prompt = if (local) "Delete this selected message for me only? Includes WhatsApp’s Delete for me step."
             else "Allow \"$label\" once, including its matching final confirmation in this app?"
-        when (review(overlay, acc, "Confirm action$scope", prompt, signature)) {
+        when (review(acc, "Selected$scope. $prompt", signature)) {
             ReviewResult.CANCELLED -> {
                 SessionBus.log("Cancelled action: $label")
-                return ActionResult(false, "The user cancelled the action. Do not retry unless they ask.", 0L)
+                return ActionResult(false, "Voice confirmation was cancelled or unavailable. No action taken. Wait for a new request.", 0L)
             }
             ReviewResult.CHANGED -> return ActionResult(false,
                 "The original screen could not be verified after approval. No action taken. Do not retry.", 0L)
@@ -1961,8 +2805,7 @@ class VoiceAgentService : Service(), LiveListener {
         }
         hud = null
         dialogGrant = null
-        confirmOverlay = null
-        reviewing = false
+        pendingReview = null
         privateScreenActive = false
     }
 
@@ -2010,6 +2853,11 @@ class VoiceAgentService : Service(), LiveListener {
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val pausePending = PendingIntent.getService(
+            this, if (input.paused) 3 else 2,
+            Intent(this, VoiceAgentService::class.java).setAction(if (input.paused) ACTION_RESUME else ACTION_PAUSE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("Glidewish")
@@ -2019,6 +2867,7 @@ class VoiceAgentService : Service(), LiveListener {
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(0, if (input.paused) "Resume" else "Pause", pausePending)
             .addAction(0, "Stop", stopPending)
             .build()
     }
@@ -2056,6 +2905,8 @@ class VoiceAgentService : Service(), LiveListener {
     companion object {
         const val ACTION_START = "com.glidewish.app.action.START"
         const val ACTION_STOP = "com.glidewish.app.action.STOP"
+        private const val ACTION_PAUSE = "com.glidewish.app.action.PAUSE"
+        private const val ACTION_RESUME = "com.glidewish.app.action.RESUME"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         private const val CHANNEL_ID = "glidewish_session"
@@ -2072,7 +2923,7 @@ class VoiceAgentService : Service(), LiveListener {
         private const val CAPTION_LINGER_MS = 1800L
         private const val LOOP_WINDOW_MS = 8000L
         private const val MAX_FRESH_FRAME_WAIT_MS = 900L
-        private const val FRAME_POLL_MS = 120L
+        private const val FRAME_POLL_MS = 80L
         private const val VISUAL_CHANGE_THRESHOLD = 4f
         private const val MIC_GATE_POLL_MS = 80L
         private const val MIC_AUDIO_TAIL_MS = 350L
@@ -2085,21 +2936,22 @@ class VoiceAgentService : Service(), LiveListener {
             "This extra action was NOT executed: only one action runs per step so its result can be checked first. " +
                 "Look at the fresh screenshot from the previous action, then call this action only if it is still needed."
         private const val UNCHANGED_NOTE =
-            "The screen did not change after this action, so the tap probably missed or hit something inactive. " +
-                "Do not claim it worked and do NOT repeat the same tap: re-check the screenshot and visible_controls (or get_ui_tree), then try a different target or report failure."
+            "No visible change confirmed. Inspect fresh controls and do not repeat the action."
         private const val UNCHANGED_SWIPE_NOTE =
             "No movement verified. Check loading and wait for new content before deciding what to do. No edge confirmed."
         private const val DUPLICATE_NOTE =
             "This was an accidental duplicate of an action that just ran; it was skipped and not executed again. " +
                 "Do not repeat it. Report the result of the first action only."
         private val SCREEN_CHANGING_TOOLS = setOf(
-            "tap", "choose_document", "select_message", "long_press", "double_tap", "pinch", "swipe", "scroll", "scroll_to",
+            "tap", "choose_document", "select_message", "quote_message", "delete_message", "delete_messages", "delete_my_messages_today",
+            "long_press", "double_tap", "pinch", "swipe", "scroll", "scroll_to",
             "tap_text", "set_toggle", "type_text", "clear_text", "press_key", "open_app",
             "open_url", "close_recent_task", "wait"
         )
         // Actions that must never run twice for a single request (excludes read-only/polling tools).
         private val DEDUPED_TOOLS = SCREEN_CHANGING_TOOLS - "wait"
         private val SCROLL_TOOLS = setOf("swipe", "scroll", "scroll_to")
+        private val POSITION_TOOLS = setOf("tap", "long_press", "double_tap", "swipe", "pinch", "point_at")
         private val PRIVATE_SCREEN_ALLOWED_KEYS = setOf(
             "HOME", "BACK", "RECENTS", "NOTIFICATIONS", "QUICK_SETTINGS",
             "DISMISS_SHADE", "POWER_MENU", "SPLIT_SCREEN", "LOCK_SCREEN",
@@ -2109,7 +2961,7 @@ class VoiceAgentService : Service(), LiveListener {
         // so controls underneath the pill can still be tapped/swiped (and so a long
         // scroll_to does not accidentally hit the overlay).
         private val OVERLAY_HIDING_TOOLS = setOf(
-            "tap", "choose_document", "select_message", "long_press", "double_tap", "pinch", "swipe", "scroll", "scroll_to",
+            "tap", "choose_document", "select_message", "quote_message", "long_press", "double_tap", "pinch", "swipe", "scroll", "scroll_to",
             "tap_text", "set_toggle", "type_text", "press_key", "close_recent_task"
         )
 
@@ -2128,6 +2980,11 @@ class VoiceAgentService : Service(), LiveListener {
             } catch (_: Exception) {
                 context.stopService(Intent(context, VoiceAgentService::class.java))
             }
+        }
+
+        fun pause(context: Context, paused: Boolean) {
+            context.startService(Intent(context, VoiceAgentService::class.java)
+                .setAction(if (paused) ACTION_PAUSE else ACTION_RESUME))
         }
     }
 }

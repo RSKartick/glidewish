@@ -29,12 +29,14 @@ class HudOverlay(
     private val onEditing: (Boolean) -> Unit,
     private val canEdit: () -> Boolean,
     private val submit: (String) -> Boolean,
+    private val onPause: ((Boolean) -> Unit)? = null,
 ) {
     private val wm = context.getSystemService(WindowManager::class.java)
     private val ime = context.getSystemService(InputMethodManager::class.java)
     private var view: LinearLayout? = null
     private var field: EditText? = null
     private var muted = false
+    private var paused = false
     private fun dp(n: Int) = (context.resources.displayMetrics.density * n).toInt()
     private var right = dp(6)
     private var top = dp(36)
@@ -149,11 +151,12 @@ class HudOverlay(
             }
         }.apply {
             gravity = Gravity.CENTER
-            contentDescription = "Stop session. Hold for microphone and typing controls."
+            contentDescription = if (paused) "Stop paused session. Hold to resume or type."
+                else "Stop session. Hold for pause, microphone and typing controls."
             background = InsetDrawable(GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(0x99101b2c.toInt())
-                setStroke(dp(1).coerceAtLeast(1), if (muted) coral else 0x88ffffff.toInt())
+                setStroke(dp(1).coerceAtLeast(1), if (paused) mint else if (muted) coral else 0x88ffffff.toInt())
             }, dp(7))
             addView(View(context).apply {
                 background = GradientDrawable().apply {
@@ -181,6 +184,12 @@ class HudOverlay(
         }
         fun collapse() { hide(); show() }
         bar.addView(button("×", "Collapse controls", Color.WHITE, ::collapse))
+        onPause?.let { pause ->
+            bar.addView(button(if (paused) "▶" else "Ⅱ", if (paused) "Resume session" else "Pause session", mint) {
+                pause(!paused)
+                collapse()
+            })
+        }
         bar.addView(button(if (muted) "Muted" else "Mic", if (muted) "Unmute" else "Mute",
             if (muted) coral else mint) {
             muted = !muted
@@ -192,10 +201,19 @@ class HudOverlay(
         })
         bar.addView(button("■", "Stop session", coral, onStop))
         val lp = floatingParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
-        lp.x = minOf(right, (context.resources.displayMetrics.widthPixels - dp(230)).coerceAtLeast(0))
+        lp.x = minOf(right, (context.resources.displayMetrics.widthPixels - dp(270)).coerceAtLeast(0))
         if (attach(bar, lp)) {
             bar.postDelayed({ if (view === bar) collapse() }, 5000L)
         } else show()
+    }
+
+    fun setPaused(value: Boolean) {
+        if (paused == value) return
+        paused = value
+        if (view != null && field == null) {
+            hide()
+            show()
+        }
     }
 
     private fun attach(bar: LinearLayout, params: LayoutParams): Boolean = try {

@@ -102,6 +102,10 @@ class GeminiLiveClient(
         return send(message)
     }
 
+    fun endAudioInput() {
+        if (ready && !closed) send(JSONObject().put("realtimeInput", JSONObject().put("audioStreamEnd", true)))
+    }
+
     fun sendText(text: String): Boolean {
         if (!ready || closed) return false
         return send(JSONObject().put("realtimeInput", JSONObject().put("text", text)))

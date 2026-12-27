@@ -11,6 +11,7 @@ import java.util.Locale
 
 data class SessionUiState(
     val running: Boolean = false,
+    val paused: Boolean = false,
     val backgroundPending: Boolean = false,
     val status: String = "Idle",
     val userText: String = "",
@@ -41,6 +42,10 @@ object SessionBus {
         _state.update { it.copy(status = status) }
     }
 
+    fun setPaused(paused: Boolean, status: String) {
+        _state.update { it.copy(paused = paused, status = status) }
+    }
+
     fun appendUserText(chunk: String) {
         if (chunk.isEmpty()) return
         _state.update { state ->
@@ -58,7 +63,7 @@ object SessionBus {
     }
 
     fun finishSession(status: String = "Idle") {
-        _state.update { it.copy(running = false, backgroundPending = false, status = status) }
+        _state.update { it.copy(running = false, paused = false, backgroundPending = false, status = status) }
     }
 
     fun log(message: String) {

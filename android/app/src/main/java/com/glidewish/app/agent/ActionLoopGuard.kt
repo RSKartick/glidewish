@@ -17,6 +17,7 @@ class ActionLoopGuard(private val windowMs: Long = 8000L) {
         val target: String,
         val point: Pair<Float, Float>?,
         val at: Long,
+        val window: Int?,
     )
 
     private val entries = ArrayDeque<Entry>()
@@ -30,12 +31,14 @@ class ActionLoopGuard(private val windowMs: Long = 8000L) {
         args: Map<String, Any?>,
         now: Long,
         point: Pair<Float, Float>? = null,
+        window: Int? = null,
     ): String? {
         if (toolName !in GUARDED_TOOLS) return null
         prune(now)
         val target = targetKey(toolName, args) ?: return null
         val candidatePoint = point ?: pointOf(args)
         for (entry in entries) {
+            if (window != null && entry.window != null && entry.window != window) continue
             val sameTarget = entry.target == target
             val nearPoint = candidatePoint != null && entry.point != null &&
                 hypot(
@@ -56,11 +59,12 @@ class ActionLoopGuard(private val windowMs: Long = 8000L) {
         args: Map<String, Any?>,
         now: Long,
         point: Pair<Float, Float>? = null,
+        window: Int? = null,
     ) {
         if (toolName !in GUARDED_TOOLS) return
         prune(now)
         val target = targetKey(toolName, args) ?: return
-        entries.addLast(Entry(target, point ?: pointOf(args), now))
+        entries.addLast(Entry(target, point ?: pointOf(args), now, window))
         while (entries.size > 16) entries.removeFirst()
     }
 

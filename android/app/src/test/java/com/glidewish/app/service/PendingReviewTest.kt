@@ -1,0 +1,84 @@
+package com.glidewish.app.service
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class PendingReviewTest {
+    private fun question() = PendingReview<String>("Send Hi to Sam").apply {
+        spoken.append("You asked me to send ‘Hi’ to Sam. Allow Send once? Should I proceed?")
+        played = true
+    }
+
+    @Test fun requiresReadbackPlaybackAndFreshInput() {
+        val review = question()
+        assertFalse(review.enableMic(true))
+        assertFalse(review.resolve("early"))
+        review.transcribe("yes", 100)
+        assertTrue(review.endQuestion())
+        assertFalse(review.enableMic(false))
+        assertTrue(review.enableMic(true))
+        assertFalse(review.resolve("missing audio"))
+        review.audioSent = true
+        assertTrue(review.resolve("answer"))
+        assertFalse(review.allows(true, 1000))
+        assertFalse(review.resolve("duplicate"))
+    }
+
+    @Test fun partialOrContradictoryReplyNeverAuthorizes() {
+        val review = question()
+        assertTrue(review.endQuestion())
+        assertTrue(review.enableMic(true))
+        review.audioSent = true
+        review.transcribe("go", 100)
+        review.transcribe(" ahead.", 200)
+        assertTrue(review.resolve("answer"))
+        assertFalse(review.allows(true, 210))
+        assertFalse(review.allows(false, 500))
+        assertTrue(review.allows(true, 500))
+        review.transcribe(" no", 510)
+        assertFalse(review.allows(true, 900))
+    }
+
+    @Test fun spokenYesWithoutToolResumesOnlyOnce() {
+        val review = question()
+        assertTrue(review.endQuestion())
+        assertTrue(review.enableMic(true))
+        review.audioSent = true
+        review.transcribe("Yes.", 200)
+        assertFalse(review.allows(true, 600))
+        assertTrue(review.finishReplyTurn())
+        assertTrue(review.allows(true, 600))
+        assertFalse(review.finishReplyTurn())
+        assertFalse(review.resolve("repeat"))
+    }
+
+    @Test fun lateTranscriptAndReversal() {
+        val review = question()
+        assertTrue(review.endQuestion())
+        assertTrue(review.enableMic(true))
+        review.audioSent = true
+        assertTrue(review.finishReplyTurn())
+        assertFalse(review.allows(true, 600))
+        review.transcribe("Yes", 650)
+        assertTrue(review.allows(true, 950))
+        review.transcribe(", cancel", 960)
+        assertFalse(review.allows(true, 1250))
+    }
+
+    @Test fun noReplyFallbackOnSilenceOrCancellation() {
+        val review = question()
+        assertTrue(review.endQuestion())
+        assertTrue(review.enableMic(true))
+        assertFalse(review.finishReplyTurn())
+        review.audioSent = true
+        review.transcribe("Yes", 100)
+        review.resolution.complete(null)
+        assertFalse(review.finishReplyTurn())
+        assertFalse(review.allows(true, 600))
+    }
+
+    @Test fun wrongTaskOrMissingAudioCancels() {
+        assertFalse(question().apply { played = false }.endQuestion())
+        assertFalse(question().apply { spoken.clear().append("Delete Hi? Should I proceed?") }.endQuestion())
+    }
+}

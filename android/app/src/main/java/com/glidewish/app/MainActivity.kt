@@ -158,9 +158,9 @@ private fun GlidewishScreen(background: () -> Unit) {
     var message by remember { mutableStateOf<String?>(null) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var allowPrivateBrowsing by remember { mutableStateOf(AppSettings.allowPrivateBrowsing(context)) }
-    var confirmRiskyActions by remember { mutableStateOf(AppSettings.confirmRiskyActions(context)) }
     var showPointer by remember { mutableStateOf(AppSettings.showPointer(context)) }
     var showCaptions by remember { mutableStateOf(AppSettings.showCaptions(context)) }
+    var confirmChat by remember { mutableStateOf(AppSettings.confirmChat(context)) }
     var speakReplies by remember { mutableStateOf(AppSettings.speakReplies(context)) }
     var blockedAppsText by remember { mutableStateOf(AppSettings.blockedApps(context).sorted().joinToString(", ")) }
     var idleMinutesText by remember { mutableStateOf(AppSettings.idleTimeoutMinutes(context).toString()) }
@@ -325,8 +325,14 @@ private fun GlidewishScreen(background: () -> Unit) {
         }
 
         Spacer(Modifier.height(10.dp))
+        if (session.running) {
+            TextButton(onClick = { VoiceAgentService.pause(context, !session.paused) }) {
+                Text(if (session.paused) "Resume session" else "Pause session")
+            }
+        }
         Text(
-            if (session.running) "Screen sharing is active. Stop ends the session."
+            if (session.paused) "Paused. Screen sharing, listening and controls are paused."
+            else if (session.running) "Screen sharing is active. Stop ends the session."
             else "Shares your screen and microphone with Gemini. After permission, Glidewish moves to the background.",
             color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp, lineHeight = 18.sp
         )
@@ -338,13 +344,16 @@ private fun GlidewishScreen(background: () -> Unit) {
                     preview?.hide()
                     preview = null
                 } else {
-                    val controls = HudOverlay(context,
+                    lateinit var controls: HudOverlay
+                    controls = HudOverlay(context,
                         onStop = { preview?.hide(); preview = null },
                         onMute = {}, onEditing = {}, canEdit = { true },
                         submit = {
                             android.widget.Toast.makeText(context, "Preview only. Nothing sent.", android.widget.Toast.LENGTH_SHORT).show()
                             true
-                        })
+                        },
+                        onPause = { controls.setPaused(it) },
+                    )
                     if (controls.show()) preview = controls
                 }
             }) { Text(if (preview == null) "Preview controls" else "End preview · no recording") }
@@ -435,7 +444,7 @@ private fun GlidewishScreen(background: () -> Unit) {
                     )
                     SetupRow(
                         title = "Floating controls",
-                        detail = "Tap the floating square to stop. Drag it to move, or hold for Mic and Aa. Also enables captions and approvals.",
+                        detail = "Tap the floating square to stop. Drag it to move, or hold for Mic and Aa. Also enables captions.",
                         granted = overlayGranted,
                         actionLabel = if (overlayGranted) "Granted" else "Allow",
                         onAction = {
@@ -519,7 +528,7 @@ private fun GlidewishScreen(background: () -> Unit) {
                     detail = if (speakReplies) {
                         "On - Glidewish speaks real answers, questions and failures. Tiny action confirmations like \"Done.\" or \"Opened Chrome.\" stay caption-only, and it stays quiet between steps."
                     } else {
-                        "Off - silent mode. Glidewish works without talking; every reply appears only as a caption if captions are on."
+                        "Off. Normal replies use captions if enabled. Voice approval questions still play."
                     },
                     checked = speakReplies,
                     warning = !speakReplies && !showCaptions,
@@ -570,18 +579,24 @@ private fun GlidewishScreen(background: () -> Unit) {
                 )
                 Spacer(Modifier.height(10.dp))
                 ToggleRow(
-                    title = "Confirm risky actions",
-                    detail = if (confirmRiskyActions) {
-                        "Send, Buy, Pay, Delete, Call, Transfer, Uninstall and similar buttons, links not spoken by you, address-bar typing, Enter submits and non-quick-setting switches ask locally first. Approval shows the app and real target. A matching follow-up dialog can share this approval."
+                    title = "Confirm chat actions",
+                    detail = if (confirmChat) {
+                        "Ask before sending a chat message or deleting a WhatsApp message for me."
                     } else {
-                        "Off — risky actions run without a local confirmation overlay. Hard blocks (own-app gestures, fuzzy risky taps, protected apps) and screen privacy still apply."
+                        "Direct requests can send text messages and delete a selected WhatsApp message for me without asking again."
                     },
-                    checked = confirmRiskyActions,
-                    warning = !confirmRiskyActions,
+                    checked = confirmChat,
+                    warning = !confirmChat,
                     onCheckedChange = {
-                        confirmRiskyActions = it
-                        AppSettings.setConfirmRiskyActions(context, it)
+                        confirmChat = it
+                        AppSettings.setConfirmChat(context, it)
                     },
+                )
+                Spacer(Modifier.height(10.dp))
+                Text("Voice confirmation", fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = "Files, Delete for everyone and other sensitive actions still require approval. Say yes to proceed or cancel to stop. Silence cancels.",
+                    fontSize = 14.sp,
                 )
                 Spacer(Modifier.height(10.dp))
                 OutlinedTextField(

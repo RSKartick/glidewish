@@ -247,9 +247,11 @@ data class GateCall(
 object ToolGate {
     private val OWN_GESTURE_TOOLS = setOf(
         "tap", "tap_text", "long_press", "double_tap", "pinch", "swipe", "scroll",
-        "scroll_to", "type_text", "clear_text", "choose_document", "select_message"
+        "scroll_to", "type_text", "clear_text", "choose_document", "select_message", "quote_message", "delete_message", "delete_messages",
+        "delete_my_messages_today"
     )
-    private val NODE_TOOLS = setOf("tap", "tap_text", "long_press", "double_tap")
+    private val NODE_TOOLS = setOf("tap", "tap_text", "long_press", "double_tap", "delete_message", "delete_messages",
+        "delete_my_messages_today")
     private val OUTBOUND_TOOLS = setOf(
         "open_url", "open_app", "type_text", "open_url_dummy", "choose_document",
         "select_message", "close_recent_task", "set_toggle"

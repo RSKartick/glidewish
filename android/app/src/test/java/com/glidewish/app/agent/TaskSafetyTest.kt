@@ -44,6 +44,30 @@ class TaskSafetyTest {
         }
     }
 
+    @Test fun failedSelectionLeavesDeleteAvailableButATapConsumesIt() = kotlinx.coroutines.runBlocking {
+        val history = GestureHistory()
+        val owner = "com.whatsapp"
+        val dialog = DeleteDialog(owner, 42, "stable")
+        var toolbarTaps = 0
+        var localTaps = 0
+        suspend fun attempt(selectionReady: Boolean) = LocalDeleteFlow.run(
+            approve = { selectionReady },
+            open = {
+                history.beginChatAction(owner, "delete").also { if (it) toolbarTaps++ }
+            },
+            read = { dialog },
+            clickLocal = { localTaps++; true },
+            pause = {},
+        )
+        assertFalse(attempt(selectionReady = false))
+        assertFalse(history.attemptedChatAction(owner, "delete"))
+        assertTrue(attempt(selectionReady = true))
+        assertTrue(history.attemptedChatAction(owner, "delete message"))
+        assertFalse(attempt(selectionReady = true))
+        assertEquals(1, toolbarTaps)
+        assertEquals(1, localTaps)
+    }
+
     @Test fun ordinaryCloseNeverDismissesTask() {
         for (request in listOf("", "close the app", "close Notes", "close this app",
             "close Notes and keep it in the background", "close Notes but don't remove it from Recents",

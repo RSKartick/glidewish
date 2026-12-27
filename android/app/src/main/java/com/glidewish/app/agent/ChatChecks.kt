@@ -3,6 +3,65 @@ package com.glidewish.app.agent
 data class Bubble(val text: String, val top: Int, val bottom: Int, val selected: Boolean = false)
 
 object ChatChecks {
+    data class DeleteTarget(val text: String, val order: String)
+
+    fun canPlanDeletes(targets: List<DeleteTarget>, visible: Map<String, List<Bubble>>): Boolean {
+        if (targets.isEmpty()) return false
+        val remaining = visible.toMutableMap()
+        for (target in targets) {
+            val rows = remaining[target.text] ?: return false
+            val picked = pick(rows, target.text, target.order) ?: return false
+            remaining[target.text] = rows - picked
+        }
+        return true
+    }
+
+    private val composerPlaceholders = setOf(
+        "message", "message…", "message...", "type a message", "write a message",
+        "chat message", "text message", "send a message",
+    )
+
+    fun draft(text: String?, showingHint: Boolean, hint: String?, description: String?, sendVisible: Boolean): String? {
+        if (showingHint) return ""
+        val value = text?.trim()?.lowercase().orEmpty()
+        val placeholder = value in composerPlaceholders ||
+            (value.isNotEmpty() && listOf(hint, description).any { it?.trim()?.lowercase() == value })
+        return if (placeholder && !sendVisible) "" else text
+    }
+
+    fun actionName(label: String): String = when (val value = label.trim().lowercase()) {
+        "send message" -> "send"
+        "delete message", "delete messages" -> "delete"
+        else -> value
+    }
+
+    fun sameButton(requested: String, actual: String) =
+        requested.isNotBlank() && actionName(requested) == actionName(actual)
+
+    // A request to complete local deletion may name the toolbar or the final dialog
+    // button. The actual taps still require those two controls in the correct order.
+    fun localDeleteLabel(label: String): Boolean =
+        actionName(label) in setOf("delete", "delete for me")
+
+    fun resumesSelection(selected: Bubble, selectedOrder: String, text: String, order: String): Boolean =
+        selected.text == text && order == selectedOrder
+
+    fun readyToSend(before: String?, now: String?, sameButton: Boolean) =
+        sameButton && !before.isNullOrBlank() && before == now
+
+    data class PendingSend(
+        val owner: String, val window: Int, val draft: String,
+        val header: String? = null, val quote: String? = null,
+    ) {
+        fun matches(owner: String, window: Int, draft: String?, sameButton: Boolean): Boolean =
+            this.owner == owner && this.window == window && readyToSend(this.draft, draft, sameButton)
+    }
+
+    data class VerifiedQuote(val owner: String, val window: Int, val body: String) {
+        fun matches(owner: String, window: Int, actual: String?): Boolean =
+            this.owner == owner && this.window == window && actual == body
+    }
+
     fun consistentOrder(request: String, order: String): Boolean {
         val newest = Regex("""\b(newest|latest|most recent|newer)\b""", RegexOption.IGNORE_CASE)
         val oldest = Regex("""\b(oldest|earliest|older)\b""", RegexOption.IGNORE_CASE)
@@ -22,8 +81,45 @@ object ChatChecks {
         }
     }
 
+    // The keyboard and toolbar can reflow rows independently. Preserve both the
+    // clicked Android row and its order among duplicate messages.
+    fun selectionAfter(before: List<Bubble>, after: List<Bubble>, target: Bubble, sameRow: Boolean): Bubble? {
+        if (!sameRow || before.size != after.size || before.any { it.selected }) return null
+        val selected = after.singleOrNull { it.selected } ?: return null
+        if (selected.text != target.text) return null
+        val original = before.sortedBy { it.top }
+        val current = after.sortedBy { it.top }
+        if (current.zipWithNext().any { (a, b) -> a.bottom > b.top }) return null
+        val index = original.indexOf(target)
+        return selected.copy(selected = false).takeIf { index >= 0 && current[index] == selected }
+    }
+
     fun verified(rows: List<Bubble>, target: Bubble): Boolean =
         rows.singleOrNull { it.selected } == target.copy(selected = true)
+
+    fun sameSelectedMessage(expectedText: String, selected: Bubble?, sameRow: Boolean): Boolean =
+        sameRow && selected?.selected == true && selected.text == expectedText
+
+    fun hasSingleSelectionCount(labels: List<String>): Boolean {
+        val counts = labels.mapNotNull { label ->
+            Regex("""^(\d+)(?: (?:messages? )?selected)?$""", RegexOption.IGNORE_CASE)
+                .matchEntire(label.trim())?.groupValues?.get(1)?.toIntOrNull()
+        }.distinct()
+        return counts == listOf(1)
+    }
+
+    fun toolbarSelection(matchesBefore: List<Bubble>, matchesAfter: List<Bubble>,
+                         sameRow: Boolean, selectedCountIsOne: Boolean): Bubble? {
+        if (!sameRow || !selectedCountIsOne) return null
+        val original = matchesBefore.singleOrNull()?.takeUnless { it.selected } ?: return null
+        return matchesAfter.singleOrNull()?.takeIf { !it.selected && it.text == original.text }
+    }
+
+    fun localDeleteVerified(
+        matchesBefore: Int, matchesAfter: Int, composerPresent: Boolean, deleteVisible: Boolean,
+        remainingRowsMatch: Boolean = matchesBefore == 1,
+    ) = matchesBefore > 0 && matchesAfter == matchesBefore - 1 && composerPresent &&
+        !deleteVisible && remainingRowsMatch
 
     fun allowEnter(chat: Boolean, search: Boolean, sendVisible: Boolean) =
         !sendVisible && (!chat || search)

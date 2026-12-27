@@ -79,7 +79,7 @@ object LocalDeleteFlow {
         approve: suspend () -> Boolean,
         open: suspend () -> Boolean,
         read: () -> DeleteDialog?,
-        clickLocal: (DeleteDialog) -> Boolean,
+        clickLocal: suspend (DeleteDialog) -> Boolean,
         pause: suspend () -> Unit
     ): Boolean {
         if (!approve() || !open()) return false

@@ -116,7 +116,8 @@ class MicCapture(private val onChunk: (ByteArray) -> Unit) {
 
 class AudioPlayer {
     private val queue = LinkedBlockingQueue<ByteArray>()
-    private val queuedBytes = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var writing = false
+    @Volatile private var lastWriteNs = 0L
     @Volatile
     private var running = false
     private var track: AudioTrack? = null
@@ -178,7 +179,7 @@ class AudioPlayer {
             try {
                 while (running || queue.isNotEmpty()) {
                     val chunk = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
-                    queuedBytes.addAndGet(-chunk.size.toLong())
+                    writing = true
                     var offset = 0
                     while (offset < chunk.size && running) {
                         val count = minOf(scratch.size, chunk.size - offset)
@@ -190,6 +191,8 @@ class AudioPlayer {
                         }
                         offset += count
                     }
+                    lastWriteNs = System.nanoTime()
+                    writing = false
                 }
             } catch (_: InterruptedException) {
             }
@@ -197,17 +200,16 @@ class AudioPlayer {
     }
 
     fun enqueue(pcm: ByteArray) {
-        if (running && pcm.isNotEmpty() && queue.offer(pcm)) {
-            queuedBytes.addAndGet(pcm.size.toLong())
-        }
+        if (running && pcm.isNotEmpty()) queue.offer(pcm)
     }
 
     /** True while reply audio is still queued or being written to the speaker. */
-    fun hasPendingAudio(): Boolean = queue.isNotEmpty() || queuedBytes.get() > 0L
+    fun hasPendingAudio(): Boolean = queue.isNotEmpty() || writing ||
+        (lastWriteNs != 0L && System.nanoTime() - lastWriteNs < 160_000_000L)
 
     fun interrupt() {
         queue.clear()
-        queuedBytes.set(0L)
+        lastWriteNs = 0L
         try {
             track?.pause()
             track?.flush()
@@ -219,7 +221,7 @@ class AudioPlayer {
     fun stop() {
         running = false
         queue.clear()
-        queuedBytes.set(0L)
+        lastWriteNs = 0L
         try {
             track?.stop()
         } catch (_: Exception) {
