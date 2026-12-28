@@ -20,6 +20,35 @@ data class ActionResult(
 
 object ToolSchema {
     fun declarations(): org.json.JSONArray = org.json.JSONArray()
+        .put(declaration(
+            name = "handle_permission",
+            description = "Choose a visible Android runtime permission option only when the user explicitly authorizes it. Ask which option when needed. Device security, settings and screen sharing are outside this tool.",
+            properties = org.json.JSONObject().put("choice", property("STRING", "ONCE, WHILE_USING, ALLOW or DENY")),
+            required = listOf("choice"),
+        ))
+        .put(declaration(
+            name = "annotate_screen",
+            description = "Show a temporary touch-through mark. Use control_id with a current observed control, or coordinates on the latest screenshot. CIRCLE uses opposite corners, ARROW points from start to end, UNDERLINE uses endpoints, NOTE displays short text at start.",
+            properties = org.json.JSONObject()
+                .put("kind", property("STRING", "CIRCLE, ARROW, UNDERLINE or NOTE"))
+                .put("control_id", property("STRING", "Optional exact ID from current observed controls"))
+                .put("start", screenPosition()).put("end", screenPosition())
+                .put("text", property("STRING", "Short NOTE text or optional caption beside a shape")),
+            required = listOf("kind"),
+        ))
+        .put(declaration(
+            name = "clear_annotations",
+            description = "Remove the temporary marks on the screen.",
+            properties = org.json.JSONObject(),
+            required = emptyList(),
+        ))
+        .put(declaration(
+            name = "draw_on_canvas",
+            description = "For an explicit drawing request, draw inside the visible whiteboard, sketch or drawing canvas. Identify accessible canvas bounds and inspect the fresh screenshot. Use up to 8 strokes of 2 to 48 points each. Keep each segment inside the canvas and clear of controls. Verify the new image before reporting success.",
+            properties = org.json.JSONObject().put("strokes", property("ARRAY", "Ordered pen strokes")
+                .put("items", property("ARRAY", "Points in one continuous stroke").put("items", screenPosition()))),
+            required = listOf("strokes"),
+        ))
         .put(
             declaration(
                 name = "resolve_approval",
@@ -36,6 +65,14 @@ object ToolSchema {
                     .put("x", property("NUMBER", "Horizontal center"))
                     .put("y", property("NUMBER", "Vertical center")),
                 required = listOf("x", "y")
+            )
+        )
+        .put(
+            declaration(
+                name = "tap_control",
+                description = "Tap one exact control ID from the latest get_ui_tree. Use this for identical labels, unlabeled icons, and when a text tap failed. IDs cannot be reused after a new UI tree. If the screen changed, inspect again. For user-directed positions without an accessible control use tap with the current screenshot.",
+                properties = org.json.JSONObject().put("id", property("STRING", "Exact observed control ID")),
+                required = listOf("id"),
             )
         )
         .put(
@@ -323,6 +360,11 @@ object ToolSchema {
         .put("text", property("STRING", "Exact bubble text without sender or timestamp"))
         .put("order", property("STRING", "NEWEST, OLDEST or UNIQUE"))
 
+    private fun screenPosition() = property("OBJECT", "Position on the current full-screen screenshot")
+        .put("properties", org.json.JSONObject().put("x", property("NUMBER", "Horizontal coordinate, 0..1000"))
+            .put("y", property("NUMBER", "Vertical coordinate, 0..1000")))
+        .put("required", org.json.JSONArray(listOf("x", "y")))
+
     private fun property(type: String, description: String): org.json.JSONObject =
         org.json.JSONObject().put("type", type).put("description", description)
 
@@ -335,7 +377,17 @@ object ToolSchema {
         val parameters = org.json.JSONObject()
             .put("type", "OBJECT")
             .put("properties", properties)
-        if (required.isNotEmpty()) parameters.put("required", org.json.JSONArray(required))
+        val action = name in ActionRisk.tools
+        if (action) {
+            properties.put("risk", property("STRING", "Risk of this exact action")
+                .put("enum", org.json.JSONArray(Risk.entries.map { it.name })))
+            properties.put("effect", property("STRING", "Describe the concrete effect and its target in 1–160 characters. Keep this identical only for dialogs continuing the same action."))
+            properties.put("user_asked", property("BOOLEAN", "True only if the user's own request explicitly specified this action and target."))
+            properties.put("scope", property("STRING", "one for one target, bulk for several, permanent for irreversible deletion")
+                .put("enum", org.json.JSONArray(ActionScope.entries.map { it.name.lowercase() })))
+        }
+        val requiredFields = if (action) required + RiskDeclaration.fields else required
+        if (requiredFields.isNotEmpty()) parameters.put("required", org.json.JSONArray(requiredFields))
         return org.json.JSONObject()
             .put("name", name)
             .put("description", description)

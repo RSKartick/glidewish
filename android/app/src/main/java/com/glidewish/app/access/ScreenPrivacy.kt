@@ -9,11 +9,15 @@ internal data class ScreenPrivacy(
     val masks: List<Rect> = emptyList(),
     val windows: List<Pair<Int, String>> = emptyList(),
     val truncated: Boolean = false,
+    val blockReason: PrivacyBlockReason? = null,
+    val outsideText: Boolean = false,
 ) {
     fun blocks(x: Float, y: Float) = blocked || masks.any { it.contains(x.toInt(), y.toInt()) }
     fun intersects(bounds: Rect): Boolean =
         bounds.width() > 0 && bounds.height() > 0 && masks.any { Rect.intersects(bounds, it) }
 }
+
+internal enum class PrivacyBlockReason { UNREADABLE_WINDOW, SENSITIVE_CONTENT, NO_VISIBLE_OWNER, INSPECTION_ERROR }
 
 internal fun Node.privateField(): Boolean {
     if (isPassword || PrivacyRules.secretType(inputType)) return true
@@ -70,12 +74,15 @@ internal fun Node.privateCard(): Boolean {
 // Trees from big launchers / Compose screens can easily exceed a few hundred nodes. Only
 // genuinely sensitive content should hide a screen; tree size alone must never do that.
 private const val MAX_INSPECT_NODES = 8000
+private val controlChrome = setOf("back", "home", "menu", "cancel", "close", "ok", "okay", "confirm", "next",
+    "continue", "done", "send", "send message", "search", "save", "delete", "allow", "deny", "more options")
 
 internal fun inspectRoot(
     root: Node,
     browsing: Boolean,
     masks: MutableList<Rect>,
     userBlocked: Set<String> = emptySet(),
+    onOutsideText: () -> Unit = {},
 ): Boolean {
     val pkg = root.packageName?.toString() ?: return false
     if (PrivacyRules.protectedApp(pkg, userBlocked)) return false
@@ -84,6 +91,8 @@ internal fun inspectRoot(
     val stack = ArrayDeque<Pair<Node, Int>>()
     stack.add(root to 0)
     var count = 0
+    var aadhaarContext = false
+    var validAadhaar = false
     while (stack.isNotEmpty()) {
         val (n, depth) = stack.removeLast()
         // A scan that cannot finish must hide the screen, never report it as safe.
@@ -100,15 +109,26 @@ internal fun inspectRoot(
             n.mask(masks)
             continue
         }
-        if (n.privateField()) return false
         val label = n.content()
+        val hasNumber = PrivacyRules.hasTwelveDigits(label)
+        if (n.isPassword || PrivacyRules.secretType(n.inputType) || (!hasNumber && n.privateField())) return false
+        val role = n.className.toString().substringAfterLast('.')
+        if (browser || n.card() || role in setOf("WebView", "SurfaceView", "TextureView", "ImageView")) onOutsideText()
         if (label.isNotBlank()) {
             if (PrivacyRules.screenSensitive(label)) return false
             if (!browsing && browser && PrivacyRules.privateBrowsingLabel(label, n.viewIdResourceName.orEmpty())) return false
+            aadhaarContext = aadhaarContext || PrivacyRules.hasAadhaarContext(label)
+            if (hasNumber) {
+                validAadhaar = validAadhaar || PrivacyRules.hasValidAadhaarNumber(label)
+                n.mask(masks)
+            }
+            if (validAadhaar && aadhaarContext) return false
             if (system && PrivacyRules.privateNotice(label) && n.notificationLabel()) {
                 n.mask(masks, 8)
                 continue
             }
+            if (!hasNumber && (!system || n.notificationLabel()) && label.trim().lowercase() !in controlChrome)
+                onOutsideText()
         }
         val childCount = try {
             n.childCount

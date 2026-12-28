@@ -4,6 +4,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PendingReviewTest {
+    @Test fun phonePanelCanAuthorizeWhileVoiceQuestionIsStillUnverified() {
+        val review = PendingReview<String>("Lock the phone", "Approve locking the phone?")
+        assertFalse(review.chooseLocally(true))
+        review.enableLocalChoice()
+        assertFalse(review.resolve("approved=true"))
+        assertTrue(review.chooseLocally(true))
+        assertFalse(review.chooseLocally(true))
+        assertFalse(review.allows(true, 2_000L))
+    }
+
+    @Test fun noAnswerAndModelApprovalCannotReleaseLocalReview() = kotlinx.coroutines.runBlocking {
+        val review = PendingReview<String>("Pay the order", localOnly = true)
+        assertFalse(review.resolve("approved=true"))
+        assertFalse(review.enableMic(true))
+        assertNull(kotlinx.coroutines.withTimeoutOrNull(20L) { review.resolution.await() })
+        assertTrue(review.chooseLocally(false))
+        assertEquals(false, review.resolution.await()?.local)
+        assertFalse(review.chooseLocally(true))
+    }
+
     private fun question() = PendingReview<String>("Send Hi to Sam").apply {
         spoken.append("You asked me to send ‘Hi’ to Sam. Allow Send once? Should I proceed?")
         played = true

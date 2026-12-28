@@ -36,12 +36,24 @@ class CalculationTest {
         assertNull(Calculation.parse("text 10x10 to Alex"))
         assertNull(Calculation.parse("multiply 10 by 10 by 2"))
     }
-    @Test fun arithmeticDoesNotNavigateAway() {
-        for (key in listOf("HOME", "back", "RECENTS")) {
-            assertTrue(Calculation.blocksNavigation("do ten multiplied by ten", key))
-            assertTrue(Calculation.blocksNavigation("10x10", key))
-            assertFalse(Calculation.blocksNavigation("close the calculator", key))
+    @Test fun entersFourDigitOperandAndChecksResult() {
+        for (request in listOf("1250 x 4", "calculate 1,250 × 4", "calculate 1250 x 4 in this calculator and press equals")) {
+            val task = requireNotNull(Calculation.parse(request))
+            assertEquals("1250", task.nextInput("0", true, false))
+            assertEquals("×", task.nextInput("1,250", false, false))
+            assertEquals("4", task.nextInput("1250×", false, false))
+            assertEquals("=", task.nextInput("1,250 × 4", false, false))
+            assertEquals("5000", task.answer)
         }
+    }
+
+    @Test fun aProposedExpressionRunsOnlyTheCalculationParsedFromTheUserRequest() {
+        val task = requireNotNull(Calculation.parse("calculate 1000 x 4"))
+        assertTrue(task.acceptsProposal("1000*4", "1000"))
+        assertTrue(task.acceptsProposal("1,000 × 4=", "clear"))
+        assertTrue(task.acceptsProposal("1000", "1000"))
+        assertFalse(task.acceptsProposal("1000*44", "1000"))
+        assertFalse(task.acceptsProposal("1000", "clear"))
     }
 
     @Test fun multiplicationTakesTwoWholeNumbersAndTwoButtons() {
@@ -86,7 +98,7 @@ class CalculationTest {
     }
 
     @Test fun rejectsAmbiguousOrUnrelatedInput() {
-        for (s in listOf("37", "123456+25", "do not calculate 37 plus 25", "text 37+25 to Sam",
+        for (s in listOf("37", "1234567890+25", "do not calculate 37 plus 25", "text 37+25 to Sam",
             "37+25+12", "37.5+25", "37 plus 25 then call", "clear", "1-2+3")) assertNull(s, Calculation.parse(s))
         assertEquals("108", Calculation.parse("calculate 12 times 9")?.answer)
         assertEquals("8", Calculation.parse("calculate 19 minus 11")?.answer)

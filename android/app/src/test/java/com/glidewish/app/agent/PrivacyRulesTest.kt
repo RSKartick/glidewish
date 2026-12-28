@@ -99,7 +99,7 @@ class PrivacyRulesTest {
     }
 
     @Test fun extendedCredentialPatternsAndProtectedApps() {
-        assertTrue(PrivacyRules.screenSensitive("Aadhaar 2345 6789 0123"))
+        assertTrue(PrivacyRules.screenSensitive("Aadhaar 2345 6789 0124"))
         assertTrue(PrivacyRules.screenSensitive("PAN ABCDE1234F"))
         assertTrue(PrivacyRules.screenSensitive("Card 4111 1111 1111 1111"))
         assertTrue(PrivacyRules.screenSensitive("API key AIzaSyA1234567890abcdefghijklmnop"))
@@ -124,6 +124,17 @@ class PrivacyRulesTest {
             assertTrue(pkg, PrivacyRules.protectedApp(pkg))
         assertTrue(PrivacyRules.protectedApp("com.example.recorder", setOf("com.example.recorder")))
         assertFalse(PrivacyRules.protectedApp("com.example.recorder", setOf("com.example.other")))
+    }
+
+    @Test fun twelveDigitsOnlyHideTheScreenWithChecksumAndContext() {
+        assertTrue(PrivacyRules.hasTwelveDigits("Order 2345 6789 0123"))
+        assertTrue(PrivacyRules.hasTwelveDigits("Order 123456789012"))
+        assertTrue(PrivacyRules.hasValidAadhaarNumber("2345 6789 0124"))
+        assertTrue(PrivacyRules.hasValidAadhaarNumber("२३४५ ६७८९ ०१२४"))
+        assertFalse(PrivacyRules.hasValidAadhaarNumber("2345 6789 0123"))
+        assertFalse(PrivacyRules.screenSensitive("Aadhaar 2345 6789 0123"))
+        assertFalse(PrivacyRules.screenSensitive("Order 2345 6789 0124"))
+        assertTrue(PrivacyRules.screenSensitive("UIDAI 2345 6789 0124"))
     }
 
     @Test fun approvalOnlyCoversTheImmediateUnchangedDialog() {

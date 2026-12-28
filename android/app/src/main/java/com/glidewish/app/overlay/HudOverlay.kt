@@ -1,6 +1,5 @@
 package com.glidewish.app.overlay
 
-import android.graphics.drawable.InsetDrawable
 import android.view.ViewConfiguration
 import android.content.Context
 import android.graphics.Color
@@ -9,6 +8,7 @@ import android.graphics.drawable.GradientDrawable
 import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -35,6 +35,9 @@ class HudOverlay(
     private val ime = context.getSystemService(InputMethodManager::class.java)
     private var view: LinearLayout? = null
     private var field: EditText? = null
+    private var statusView: TextView? = null
+    private var glyph: View? = null
+    private var status = "Connecting…"
     private var muted = false
     private var paused = false
     private fun dp(n: Int) = (context.resources.displayMetrics.density * n).toInt()
@@ -42,6 +45,29 @@ class HudOverlay(
     private var top = dp(36)
     private val mint = 0xff74f5d2.toInt()
     private val coral = 0xffff8e88.toInt()
+    private fun controlWidth() = minOf(dp(174), context.resources.displayMetrics.widthPixels)
+
+    fun setStatus(message: String) {
+        val model = when {
+            message.startsWith("Private screen") -> "Private screen"
+            message.startsWith("Checking privacy") -> "Checking privacy"
+            message.contains("confirm", true) || message.startsWith("Review") || message.startsWith("Listening for") -> "Awaiting reply"
+            message.startsWith("Mic muted") -> "Mic muted"
+            message.startsWith("Paused") -> "Paused"
+            message.startsWith("Interrupted") -> "Listening"
+            else -> message.removeSuffix("…")
+        }
+        if (status == model) return
+        status = model
+        statusView?.text = status
+        glyph?.background?.setTint(statusColor())
+    }
+
+    private fun statusColor() = when (status) {
+        "Private screen", "Paused", "Mic muted", "Awaiting reply" -> coral
+        "Listening" -> mint
+        else -> 0xffa4beff.toInt()
+    }
 
     private fun button(label: String, description: String, tint: Int, action: () -> Unit) =
         TextView(context).apply {
@@ -77,18 +103,20 @@ class HudOverlay(
         if (target == null) return
         val display = context.resources.displayMetrics
         val rtl = context.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
-        val size = dp(48)
-        val x = if (rtl) right else display.widthPixels - size - right
-        if (Area(x, top, x + size, top + size).overlap(target) > 0) {
-            right = if (right < display.widthPixels / 2) (display.widthPixels - size - dp(6)).coerceAtLeast(0) else dp(6)
+        val width = controlWidth()
+        val x = if (rtl) right else display.widthPixels - width - right
+        if (Area(x, top, x + width, top + dp(44)).overlap(target) > 0) {
+            right = if (right < (display.widthPixels - width) / 2)
+                (display.widthPixels - width - dp(6)).coerceAtLeast(0) else dp(6)
         }
     }
 
     fun show(): Boolean {
         if (!Settings.canDrawOverlays(context)) return false
         if (view != null) return true
-        val size = dp(48)
-        val lp = floatingParams(size, size)
+        val width = controlWidth()
+        val height = dp(44)
+        val lp = floatingParams(width, height)
         val rtl = context.resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL
         val stop = object : LinearLayout(context) {
             private val slop = ViewConfiguration.get(context).scaledTouchSlop
@@ -112,8 +140,8 @@ class HudOverlay(
 
             fun position(x: Int, y: Int) {
                 val display = resources.displayMetrics
-                right = x.coerceIn(0, (display.widthPixels - size).coerceAtLeast(0))
-                top = y.coerceIn(dp(26), (display.heightPixels - size - dp(28)).coerceAtLeast(dp(26)))
+                right = x.coerceIn(0, (display.widthPixels - width).coerceAtLeast(0))
+                top = y.coerceIn(dp(26), (display.heightPixels - height - dp(28)).coerceAtLeast(dp(26)))
                 lp.x = right
                 lp.y = top
                 if (isAttachedToWindow) runCatching { wm.updateViewLayout(this, lp) }
@@ -143,27 +171,44 @@ class HudOverlay(
                     }
                     MotionEvent.ACTION_UP -> {
                         removeCallbacks(hold)
-                        if (!dragging && !held && isAttachedToWindow) performClick()
+                        val stopSide = if (rtl) event.x < dp(44) else event.x >= width - dp(44)
+                        if (!dragging && !held && isAttachedToWindow && stopSide) performClick()
                     }
                     MotionEvent.ACTION_CANCEL -> removeCallbacks(hold)
                 }
                 return true
             }
         }.apply {
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_VERTICAL
+            setPaddingRelative(dp(10), 0, 0, 0)
             contentDescription = if (paused) "Stop paused session. Hold to resume or type."
                 else "Stop session. Hold for pause, microphone and typing controls."
-            background = InsetDrawable(GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(0x99101b2c.toInt())
-                setStroke(dp(1).coerceAtLeast(1), if (paused) mint else if (muted) coral else 0x88ffffff.toInt())
-            }, dp(7))
-            addView(View(context).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(22).toFloat()
+                setColor(0xc4121c2b.toInt())
+                setStroke(dp(1).coerceAtLeast(1), 0x557e95ba)
+            }
+            glyph = View(context).apply {
                 background = GradientDrawable().apply {
-                    cornerRadius = dp(3).toFloat()
-                    setColor(if (muted) coral else Color.WHITE)
+                    cornerRadius = dp(4).toFloat()
+                    setColor(statusColor())
                 }
-            }, LinearLayout.LayoutParams(dp(12), dp(12)))
+                rotation = 45f
+            }.also { addView(it, LinearLayout.LayoutParams(dp(9), dp(9))) }
+            statusView = TextView(context).apply {
+                text = status
+                textSize = 12f
+                setTextColor(Color.WHITE)
+                setPaddingRelative(dp(8), 0, 0, 0)
+                setSingleLine()
+                ellipsize = TextUtils.TruncateAt.END
+            }.also { addView(it, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)) }
+            addView(TextView(context).apply {
+                text = "■"
+                gravity = Gravity.CENTER
+                textSize = 13f
+                setTextColor(Color.WHITE)
+            }, LinearLayout.LayoutParams(dp(44), height))
             setOnClickListener { onStop() }
             setOnLongClickListener { showTools(); true }
             position(right, top)
@@ -221,6 +266,36 @@ class HudOverlay(
         view = bar
         true
     } catch (_: Exception) { false }
+
+    internal fun showApproval(detail: String, answer: (Boolean) -> Unit): Boolean {
+        hide()
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(0xff101722.toInt())
+                setStroke(dp(1), 0x6674f5d2)
+            }
+        }
+        card.addView(TextView(context).apply {
+            text = detail
+            textSize = 14f
+            setTextColor(Color.WHITE)
+        })
+        card.addView(LinearLayout(context).apply {
+            addView(button("Deny", "Deny this action", coral) { answer(false) }.apply { filterTouchesWhenObscured = true })
+            addView(button("Approve", "Approve this action", mint) { answer(true) }.apply { filterTouchesWhenObscured = true })
+            addView(button("Stop", "Stop session", coral, onStop))
+        })
+        val params = floatingParams(minOf(dp(420), context.resources.displayMetrics.widthPixels - dp(16)), LayoutParams.WRAP_CONTENT)
+        params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        params.x = 0
+        params.y = dp(44)
+        params.flags = params.flags or LayoutParams.FLAG_SECURE
+        params.title = "Glidewish approval"
+        return attach(card, params).also { if (!it) show() }
+    }
 
     private fun edit() {
         hide()
@@ -284,6 +359,8 @@ class HudOverlay(
     fun hide() {
         val editing = field
         field = null
+        statusView = null
+        glyph = null
         if (editing != null) ime.hideSoftInputFromWindow(editing.windowToken, 0)
         view?.let { runCatching { wm.removeViewImmediate(it) } }
         view = null

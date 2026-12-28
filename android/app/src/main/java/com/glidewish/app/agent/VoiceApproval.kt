@@ -7,6 +7,8 @@ internal object VoiceApproval {
 
     fun accepts(finalReply: String?): Boolean = reply.matches(finalReply.orEmpty().trim())
 
+    fun sameQuestion(expected: String, spoken: String) = UrlPolicy.words(expected) == UrlPolicy.words(spoken)
+
     fun readBack(request: String, speech: String): Boolean {
         fun words(value: String) = value.lowercase().replace(Regex("""[^\p{L}\p{N}]+"""), " ").trim()
         val spoken = words(speech)

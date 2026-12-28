@@ -1,6 +1,12 @@
 package com.glidewish.accuracylab
 
+import android.Manifest
 import android.app.Activity
+import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -18,7 +24,7 @@ import com.glidewish.app.access.UiGeometry
 import com.glidewish.app.util.Coordinates
 import kotlin.random.Random
 
-/** No permissions. Events are dispatched only into this Activity's own view hierarchy. */
+/** Test inputs and results stay inside the fixture's activity. */
 class LabActivity : Activity() {
     private val names = listOf("Blue", "Blue Jay", "Berry", "Blueberry", "Mint", "Pine", "Rose", "Rose Gold")
     private val scores = linkedMapOf<String, Counts>()
@@ -64,6 +70,16 @@ class LabActivity : Activity() {
             textSize = 18f
             setPadding(32, 12, 32, 12)
             text = "Target Lab · ready"
+        }
+        if (intent.getBooleanExtra("canvas", false)) {
+            showDrawingFixture()
+            return
+        }
+        if (intent.getBooleanExtra("requestCamera", false)) {
+            setContentView(status)
+            status.text = "Runtime permission fixture"
+            status.post { requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_REQUEST) }
+            return
         }
         board = FrameLayout(this)
         buttons = names.map { name ->
@@ -116,6 +132,75 @@ class LabActivity : Activity() {
                 board.postDelayed({ trial(0) }, 350)
             }
         }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode != CAMERA_REQUEST) return
+        val outcome = when (results.firstOrNull()) {
+            PackageManager.PERMISSION_GRANTED -> "camera granted"
+            PackageManager.PERMISSION_DENIED -> "camera denied"
+            else -> "camera request cancelled"
+        }
+        hit(outcome)
+    }
+
+    private fun showDrawingFixture() {
+        val canvas = object : View(this) {
+            private val lines = Path()
+            private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(20, 80, 130)
+                strokeWidth = 6f
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+
+            init {
+                contentDescription = "Drawing canvas"
+                setBackgroundColor(Color.WHITE)
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                canvas.drawPath(lines, ink)
+            }
+
+            override fun performClick(): Boolean = super.performClick()
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> lines.moveTo(event.x, event.y)
+                    MotionEvent.ACTION_MOVE -> {
+                        for (index in 0 until event.historySize)
+                            lines.lineTo(event.getHistoricalX(index), event.getHistoricalY(index))
+                        lines.lineTo(event.x, event.y)
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        lines.lineTo(event.x, event.y)
+                        performClick()
+                        hit("stroke")
+                    }
+                    MotionEvent.ACTION_CANCEL -> hit("interrupted stroke")
+                }
+                invalidate()
+                return true
+            }
+        }
+        val touchOnly = object : Button(this) {
+            override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean =
+                if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) false
+                else super.performAccessibilityAction(action, arguments)
+        }.apply {
+            text = "Touch test"
+            setOnClickListener { hit("touch test") }
+        }
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(status)
+            addView(touchOnly)
+            addView(canvas, LinearLayout.LayoutParams(-1, 0, 1f))
+        })
     }
 
     private fun arrange() {
@@ -205,5 +290,9 @@ class LabActivity : Activity() {
         status.text = "Target Lab · $outcome"
         filesDir.resolve("results.txt").writeText(outcome + "\n" +
             scores.entries.joinToString("\n") { "${it.key} ${it.value}" })
+    }
+
+    private companion object {
+        const val CAMERA_REQUEST = 7
     }
 }

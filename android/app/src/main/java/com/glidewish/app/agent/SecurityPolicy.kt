@@ -86,6 +86,15 @@ class RequestTracker(private val maxActions: Int = MAX_ACTIONS) {
         return actions > maxActions
     }
 
+    /**
+     * Extends the current request's budget after the user explicitly confirms continuing past
+     * the limit. Resetting the counter grants one fresh batch instead of re-asking on every
+     * later action in the same task.
+     */
+    fun extendAfterLimitConfirmation() {
+        if (!interrupted) actions = 0
+    }
+
     companion object {
         const val MAX_ACTIONS = 40
         const val FOLLOWUP_GRACE_MS = 30_000L
@@ -235,6 +244,7 @@ data class GateCall(
     val y1: Float = 0f,
     val x2: Float = 0f,
     val y2: Float = 0f,
+    val controlId: String? = null,
 ) {
     val isEnter: Boolean get() = name == "press_key" && key.trim().equals("ENTER", true)
     val isSwipeTap: Boolean get() = name == "swipe" && PolicyRules.swipeIsTap(distancePx, 0f)

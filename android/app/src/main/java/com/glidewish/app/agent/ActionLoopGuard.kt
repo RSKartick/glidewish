@@ -18,6 +18,7 @@ class ActionLoopGuard(private val windowMs: Long = 8000L) {
         val point: Pair<Float, Float>?,
         val at: Long,
         val window: Int?,
+        val state: Int?,
     )
 
     private val entries = ArrayDeque<Entry>()
@@ -32,6 +33,7 @@ class ActionLoopGuard(private val windowMs: Long = 8000L) {
         now: Long,
         point: Pair<Float, Float>? = null,
         window: Int? = null,
+        state: Int? = null,
     ): String? {
         if (toolName !in GUARDED_TOOLS) return null
         prune(now)
@@ -39,6 +41,8 @@ class ActionLoopGuard(private val windowMs: Long = 8000L) {
         val candidatePoint = point ?: pointOf(args)
         for (entry in entries) {
             if (window != null && entry.window != null && entry.window != window) continue
+            val stateChanged = state != null && entry.state != null && entry.state != state
+            if (stateChanged && !isStateful(entry.target)) continue
             val sameTarget = entry.target == target
             val nearPoint = candidatePoint != null && entry.point != null &&
                 hypot(
@@ -60,11 +64,12 @@ class ActionLoopGuard(private val windowMs: Long = 8000L) {
         now: Long,
         point: Pair<Float, Float>? = null,
         window: Int? = null,
+        state: Int? = null,
     ) {
         if (toolName !in GUARDED_TOOLS) return
         prune(now)
         val target = targetKey(toolName, args) ?: return
-        entries.addLast(Entry(target, point ?: pointOf(args), now, window))
+        entries.addLast(Entry(target, point ?: pointOf(args), now, window, state))
         while (entries.size > 16) entries.removeFirst()
     }
 
@@ -97,10 +102,14 @@ class ActionLoopGuard(private val windowMs: Long = 8000L) {
         return x to y
     }
 
+    private fun isStateful(target: String) = target in setOf(
+        "key:MEDIA_PLAY_PAUSE", "text:switch camera", "text:switch cameras", "text:flip camera", "text:play/pause",
+    )
+
     companion object {
         private val GUARDED_TOOLS = setOf("tap", "tap_text", "long_press", "double_tap", "press_key")
         private val GUARDED_KEYS = setOf("MEDIA_PLAY_PAUSE", "ENTER")
-        private const val POINT_BUCKET = 40f
-        private const val NEAR_POINT = 60.0
+        private const val POINT_BUCKET = 16f
+        private const val NEAR_POINT = 18.0
     }
 }

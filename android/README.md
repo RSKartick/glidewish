@@ -4,6 +4,8 @@ Glidewish is a standalone Android voice and text assistant. During a session it 
 
 Glidewish uses standard Android APIs and is not tied to a specific phone brand. The [Gradle settings](settings.gradle.kts) include only the active `:app` module.
 
+The [control design](CONTROL_DESIGN.md) describes early app opening from speech, screen annotations, the floating status capsule, and how Glidewish verifies Android controls.
+
 ## What you need
 
 - A Windows, macOS or Linux PC with Android Studio (or Android SDK Platform 37 and JDK 17) only to **build** the APK.

@@ -23,7 +23,7 @@ internal object PrivacyRules {
     // "password" or a five-digit number in an ordinary article, chat message or order
     // must never turn an app into a "private screen".
     private val screenSecret = Regex(
-        """(?i)\b(otp|totp|one[- ]?time(?: password| code| pin)?|verification code|verify your identity|verification required|identity verification|two.factor authentication|2fa|mfa|authentication required|authentication code|security code|login code|sign[- ]?in code|confirmation code|passcode|confirm (?:your )?pin|enter (?:your )?pin|unlock pin|upi pin|mpin|cvv|cvc|card number|card details|seed phrase|recovery phrase|private key|social security|ssn|bank account|account number|online banking|netbanking|mobile banking|enter (?:your )?password|password required|current password|confirm password|temporary password|api key|secret key|access token)\b|ओटीपी|ओ टी पी|सत्यापन कोड|लॉगिन कोड|साइन इन कोड|सुरक्षा कोड|वन टाइम पासवर्ड"""
+        """(?i)\b(otp|totp|one[- ]?time (?:password|code|pin|passcode)|verification code|verify your identity|verification required|identity verification|two.factor authentication|2fa|mfa|authentication required|authentication code|security code|login code|sign[- ]?in code|confirmation code|passcode|confirm (?:your )?pin|enter (?:your )?pin|unlock pin|upi pin|mpin|cvv|cvc|card number|card details|seed phrase|recovery phrase|private key|social security|ssn|bank account|account number|online banking|netbanking|mobile banking|enter (?:your )?password|password required|current password|confirm password|temporary password|api key|secret key|access token)\b|ओटीपी|ओ टी पी|सत्यापन कोड|लॉगिन कोड|साइन इन कोड|सुरक्षा कोड|वन टाइम पासवर्ड"""
     )
 
     // Contexts where "code" + digits is an address, order, coupon or error, not an OTP.
@@ -36,8 +36,16 @@ internal object PrivacyRules {
         """(?i)(?:\b$fourToEight\b.{0,40}\b(?:sign\s*in|log\s*in|login|verify|verification|authenticate|do\s+not\s+share|don't\s+share)\b|\b(?:use|enter)\s+(?:this\s+)?(?:code\s+|otp\s+)?$fourToEight\b|\b(?:sign\s*in|log\s*in|login|verify|verification|authenticate|do\s+not\s+share|don't\s+share)\b.{0,40}\b$fourToEight\b|आपका\s+(?:ओटीपी|सत्यापन\s+कोड|कोड).{0,20}$fourToEight|$fourToEight.{0,20}(?:साइन\s*इन|लॉग\s*इन|सत्यापित|साझा\s+न\s+करें))"""
     )
 
-    // 12-digit Aadhaar, but never the first 12 digits of a 16-digit card-like number.
-    private val aadhaar = Regex("""(?<![0-9])[2-9]$digit{3}[ -]?$digit{4}[ -]?$digit{4}(?![ -]?$digit)(?![0-9])""")
+    private val twelveDigits = Regex("""(?<!$digit)(?<!$digit[ -])$digit{4}[ -]?$digit{4}[ -]?$digit{4}(?![ -]?$digit)""")
+    private val aadhaarContext = Regex("""(?i)\b(?:aadhaar|aadhar|uidai)\b|आधार""")
+    private val verhoeffMultiply = listOf(
+        "0123456789", "1234067895", "2340178956", "3401289567", "4012395678",
+        "5987604321", "6598710432", "7659821043", "8765932104", "9876543210",
+    )
+    private val verhoeffPermute = listOf(
+        "0123456789", "1576283094", "5803796142", "8916043527",
+        "9453126870", "4286573901", "2793806415", "7046913258",
+    )
     private val pan = Regex("""\b[A-Z]{5}[0-9]{4}[A-Z]\b""")
     private val apiKey = Regex("""\b(?:AIza[0-9A-Za-z_-]{16,}|ghp_[0-9A-Za-z]{16,}|sk-[0-9A-Za-z_-]{16,})\b""")
     private val cardCandidate = Regex("""(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)""")
@@ -76,7 +84,18 @@ internal object PrivacyRules {
         luhnValid(match.value.filter(Char::isDigit))
     }
 
-    private fun containsAadhaar(text: String): Boolean = aadhaar.containsMatchIn(text)
+    fun hasTwelveDigits(text: String) = twelveDigits.containsMatchIn(text)
+
+    fun hasAadhaarContext(text: String) = aadhaarContext.containsMatchIn(text)
+
+    fun hasValidAadhaarNumber(text: String): Boolean = twelveDigits.findAll(text).any { match ->
+        val digits = match.value.mapNotNull(Char::digitToIntOrNull)
+        digits.first() in 2..9 && digits.asReversed().foldIndexed(0) { index, check, digit ->
+            verhoeffMultiply[check][verhoeffPermute[index % 8][digit].digitToInt()].digitToInt()
+        } == 0
+    }
+
+    private fun containsAadhaar(text: String) = hasAadhaarContext(text) && hasValidAadhaarNumber(text)
 
     private fun containsPan(text: String): Boolean = pan.containsMatchIn(text)
 

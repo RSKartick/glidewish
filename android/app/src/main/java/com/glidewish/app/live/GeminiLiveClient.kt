@@ -18,6 +18,7 @@ interface LiveListener {
     fun onReady()
     fun onAudio(pcm: ByteArray)
     fun onUserText(text: String)
+    fun onInterimUserText(text: String) {}
     fun onModelText(text: String)
     fun onTurnComplete()
     fun onCancelled(ids: Set<String>)
@@ -220,7 +221,7 @@ class GeminiLiveClient(
             ready = false
             val code = response?.code
             val serverDetail = response?.let { readErrorDetail(it) }
-            Log.w(TAG, "Live connection failure: ${t.javaClass.simpleName} HTTP ${code ?: "-"}")
+            Log.w(TAG, "LIVE_CONNECTION_FAILED")
             val message = when {
                 code == 400 || code == 401 || code == 403 -> buildString {
                     append("API key rejected by Gemini (HTTP $code)")
@@ -301,7 +302,6 @@ class GeminiLiveClient(
                 }
             }
             if (calls.isNotEmpty()) {
-                Log.i(TAG, "toolCall: " + calls.joinToString(", ") { "${it.name}#${it.id.take(12)}" })
                 listener.onToolCalls(calls)
             }
             return
@@ -333,6 +333,9 @@ class GeminiLiveClient(
         }
         val input = content.optJSONObject("inputTranscription")
             ?: content.optJSONObject("input_transcription")
+        val interim = content.optJSONObject("interimInputTranscription")
+            ?: content.optJSONObject("interim_input_transcription")
+        interim?.optString("text")?.let { if (it.isNotBlank()) listener.onInterimUserText(it) }
         input?.optString("text")?.let { if (it.isNotEmpty()) listener.onUserText(it) }
 
         val output = content.optJSONObject("outputTranscription")

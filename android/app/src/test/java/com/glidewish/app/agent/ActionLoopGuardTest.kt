@@ -5,6 +5,29 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ActionLoopGuardTest {
+    @Test fun identicalButtonCanAdvanceTwoDifferentStatesInTheSameWindow() {
+        val guard = ActionLoopGuard()
+        val next = mapOf("text" to "Next")
+        guard.record("tap_text", next, now = 100L, window = 3, state = 101)
+        assertNotNull(guard.blockReason("tap_text", next, now = 200L, window = 3, state = 101))
+        assertNull(guard.blockReason("tap_text", next, now = 200L, window = 3, state = 102))
+    }
+
+    @Test fun nearbyDistinctButtonsAndVerifiedCalculatorProgressCanContinue() {
+        val guard = ActionLoopGuard()
+        val zero = mapOf("x" to 480, "y" to 820)
+        val equals = mapOf("x" to 515, "y" to 820)
+        guard.record("tap", zero, now = 100L, window = 3, state = 101)
+        assertNull(guard.blockReason("tap", equals, now = 200L, window = 3, state = 101))
+        assertNull(guard.blockReason("tap", zero, now = 200L, window = 3, state = 102))
+    }
+
+    @Test fun cameraFlipRemainsProtectedAcrossVisualUpdates() {
+        val guard = ActionLoopGuard()
+        val flip = mapOf("text" to "Switch camera")
+        guard.record("tap_text", flip, now = 100L, state = 101)
+        assertNotNull(guard.blockReason("tap_text", flip, now = 200L, state = 102))
+    }
     @Test fun newWindowCanUseSamePointButDoesNotResetTheOldGuard() {
         val guard = ActionLoopGuard()
         val point = mapOf("x" to 900, "y" to 800)
