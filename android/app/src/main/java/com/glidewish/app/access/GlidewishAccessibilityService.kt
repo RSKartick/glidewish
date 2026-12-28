@@ -1561,10 +1561,44 @@ class GlidewishAccessibilityService : AccessibilityService() {
         else ActionResult(false, "Toggle state unconfirmed. Do not tap again.", 0L, point, uncertain = true)
     }
 
-    private fun toggleQueryAliases(name: String): Set<String> = ToggleNames.aliases(name)
+    private fun toggleQueryAliases(name: String): Set<String> {
+        val q = normalize(name)
+        val aliases = linkedSetOf(q)
+        when (q) {
+            "wifi", "wi", "internet", "wlan", "wifiinternet" ->
+                aliases += listOf("wifi", "internet", "wlan")
+            "torch" -> aliases += "flashlight"
+            "flashlight" -> aliases += "torch"
+            "dnd", "donotdisturb", "donotdisturbmode" ->
+                aliases += listOf("dnd", "donotdisturb")
+            "airplane", "airplanemode", "flightmode" ->
+                aliases += listOf("airplane", "airplanemode", "flightmode")
+            "autorotate", "autoorientation", "rotate" ->
+                aliases += listOf("autorotate", "autoorientation")
+            "mobiledata", "cellular", "celldata", "data" ->
+                aliases += listOf("mobiledata", "cellular")
+            "hotspot", "wifihotspot", "personaphotspot", "tethering" ->
+                aliases += listOf("hotspot", "tethering")
+            "bluetooth" -> aliases += "bluetooth"
+        }
+        aliases.remove("")
+        return aliases
+    }
 
-    private fun toggleLabelScore(label: String, aliases: Set<String>): Int =
-        ToggleNames.labelScore(label, aliases)
+    private fun toggleLabelScore(label: String, aliases: Set<String>): Int {
+        if (label.isEmpty()) return 0
+        var best = 0
+        for (alias in aliases) {
+            val score = when {
+                label == alias -> 1000
+                alias.length >= 4 && label.startsWith(alias) -> 800
+                alias.length >= 5 && label.contains(alias) -> 600
+                else -> 0
+            }
+            if (score > best) best = score
+        }
+        return best
+    }
 
     private fun findToggleCandidate(aliases: Set<String>): ToggleCandidate? {
         val roots = allWindowRoots().map { it.second }.ifEmpty { listOfNotNull(topAppRoot()) }
