@@ -65,6 +65,10 @@ internal object ActionRisk {
     fun unknownInSensitiveApp(pkg: String, labels: List<String>, floor: Risk): Boolean =
         RiskyActions.riskyPackage(pkg) && floor == Risk.NONE && labels.none { controlLabel(it) in knownNavigation }
 
+    fun needsControlReview(pkg: String, labels: List<String>, floor: Risk, verifiedStoreSearch: Boolean): Boolean =
+        (!verifiedStoreSearch && unknownInSensitiveApp(pkg, labels, floor)) ||
+            (floor == Risk.NONE && labels.any { RiskyActions.isRisky(it) && controlLabel(it) !in generic })
+
     fun scope(declared: ActionScope, labels: List<String>, tool: String): ActionScope {
         val observed = when {
             labels.any { permanent.containsMatchIn(controlLabel(it)) } -> ActionScope.PERMANENT

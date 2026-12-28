@@ -93,4 +93,64 @@ class ActionRiskTest {
         approval.clearChain()
         assertFalse(approval.covers(effect, "dialog", "confirm", eligible = true))
     }
+
+    @Test fun namedPlayStoreSearchDoesNotNeedApprovalForPreparation() {
+        val request = "Let open Play Store and install Telegram"
+        val store = GateTarget(packageName = "com.android.vending", key = "visible-search")
+        val field = store.copy(isSearchField = true)
+        val searchLabels = listOf("Search apps & games")
+        fun check(call: GateCall, target: GateTarget, controls: List<String>, editorText: String?) {
+            val verified = PlayStoreSearch.authorizes(call, target, controls, request, editorText, inDialog = false)
+            assertTrue(verified)
+            val floor = ActionRisk.floor(controls)
+            val needsReview = ActionRisk.needsControlReview(target.packageName, controls, floor, verified)
+            assertFalse(ActionRisk.decide(none, floor, ActionScope.ONE, unknown = needsReview).ask)
+        }
+
+        check(GateCall("tap_text", text = "Search apps & games"), store, searchLabels, null)
+        check(GateCall("type_text", text = "Telegram"), field, emptyList(), "")
+        check(GateCall("tap"), store, searchLabels, "Telegram")
+        assertEquals(Verdict.ALLOW, ToolGate.verdict(
+            GateCall("press_key", key = "ENTER"), field.copy(fieldText = "Telegram"), request, "com.glidewish.app",
+        ))
+    }
+
+    @Test fun storeSearchPreparationRequiresObservedControlsAndMatchingQuery() {
+        val store = GateTarget(packageName = "com.android.vending", key = "visible-search", isSearchField = true)
+        val request = "Please search for Telegram on Google Play and install it"
+        val typing = GateCall("type_text", text = "Telegram")
+        val tap = GateCall("tap_text", text = "Search apps & games")
+        val search = listOf("Search apps & games")
+        assertTrue(PlayStoreSearch.authorizes(typing, store, emptyList(), request, "", inDialog = false))
+        assertFalse(PlayStoreSearch.authorizes(typing.copy(text = "Telegram X"), store, emptyList(), request, "", false))
+        assertFalse(PlayStoreSearch.authorizes(typing, store.copy(isSearchField = false), emptyList(), request, "", false))
+        assertFalse(PlayStoreSearch.authorizes(typing, store, emptyList(), request, null, false))
+        assertFalse(PlayStoreSearch.authorizes(tap, store, search, request, "Signal", false))
+        assertFalse(PlayStoreSearch.authorizes(tap, store, emptyList(), request, "", false))
+        assertFalse(PlayStoreSearch.authorizes(tap, store.copy(ambiguous = true), search, request, "", false))
+        assertFalse(PlayStoreSearch.authorizes(tap, store.copy(key = ""), search, request, "", false))
+        assertFalse(PlayStoreSearch.authorizes(tap, store, search, "Do not install Telegram", "", false))
+        assertFalse(PlayStoreSearch.authorizes(tap, store, search, request, "", true))
+        assertFalse(PlayStoreSearch.authorizes(
+            tap, store.copy(packageName = "com.android.packageinstaller"), search, request, "", false,
+        ))
+    }
+
+    @Test fun storeSearchLeavesInstallPaymentAndOtherApprovalGuardsInPlace() {
+        val request = "Open Play Store and install Telegram"
+        val store = GateTarget(packageName = "com.android.vending", key = "visible-control")
+        for ((label, expectedRisk) in listOf("Install" to Risk.SECURITY, "Buy" to Risk.MONEY, "Allow" to Risk.SECURITY)) {
+            val controls = listOf(label, "Search")
+            val call = GateCall("tap_text", text = label)
+            assertFalse(PlayStoreSearch.authorizes(call, store, controls, request, "Telegram", false))
+            val decision = ActionRisk.decide(none, ActionRisk.floor(controls), ActionScope.ONE)
+            assertEquals(expectedRisk, decision.risk)
+            assertTrue(decision.ask)
+        }
+        assertTrue(ActionRisk.needsControlReview(store.packageName, emptyList(), Risk.NONE, verifiedStoreSearch = false))
+        val typing = GateCall("type_text", text = "Telegram")
+        val search = store.copy(isSearchField = true)
+        assertEquals(Verdict.CONFIRM, ToolGate.verdict(typing, search, request, "com.glidewish.app", audioUntrusted = true))
+        assertEquals(Verdict.CONFIRM, ToolGate.verdict(typing, search, request, "com.glidewish.app", overActionLimit = true))
+    }
 }

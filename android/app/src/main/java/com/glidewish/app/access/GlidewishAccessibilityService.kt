@@ -1981,6 +1981,14 @@ class GlidewishAccessibilityService : AccessibilityService() {
         return if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
     }
 
+    internal fun searchEditorText(owner: String, field: FieldState?): String? = try {
+        field?.takeIf {
+            it.packageName == owner && it.isSearchField && !it.isAddressBar && it.node.isFocused
+        }?.let(::editorValue)
+    } catch (_: IllegalStateException) {
+        null
+    }
+
     internal suspend fun replaceText(field: FieldState?, text: String, clear: Boolean): ActionResult {
         if (!clear && (text.isEmpty() || PrivacyRules.secretInput(text)))
             return ActionResult(false, "Missing or protected input.", 0L)

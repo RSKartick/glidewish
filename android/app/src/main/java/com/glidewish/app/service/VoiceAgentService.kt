@@ -3,6 +3,7 @@ package com.glidewish.app.service
 import com.glidewish.app.session.SessionHistory
 import com.glidewish.app.agent.ActionApproval
 import com.glidewish.app.agent.ActionRisk
+import com.glidewish.app.agent.PlayStoreSearch
 import com.glidewish.app.agent.ApprovedEffect
 import com.glidewish.app.agent.Risk
 import com.glidewish.app.agent.RiskDeclaration
@@ -1773,7 +1774,12 @@ class VoiceAgentService : Service(), LiveListener {
         val target: GateTarget,
         val resolved: ResolvedTarget? = null,
         val editor: FieldState? = null,
-    )
+        val storeSearchText: String? = null,
+    ) {
+        fun isStoreSearch(controls: List<String>, request: String, inDialog: Boolean): Boolean =
+            resolved?.clickable?.isCheckable != true &&
+                PlayStoreSearch.authorizes(call, target, controls, request, storeSearchText, inDialog)
+    }
 
     private fun buildGateCall(call: ToolCall, controlId: String? = null): GateCall {
         val x1 = call.numberArg("x1") ?: 0f
@@ -1942,7 +1948,16 @@ class VoiceAgentService : Service(), LiveListener {
             )
             else -> GateTarget(packageName = topPkg, appLabel = acc.appLabel(topPkg))
         }
-        return GateCheck(gc, target, resolved, editor)
+        val storeSearchText = if (PlayStoreSearch.isStore(target.packageName)) {
+            when (call.name) {
+                "tap", "tap_text" -> if (resolved?.clickable == null) null else {
+                    acc.searchEditorText(target.packageName, runCatching { acc.fieldState() }.getOrNull())
+                }
+                "type_text" -> acc.searchEditorText(target.packageName, editor)
+                else -> null
+            }
+        } else null
+        return GateCheck(gc, target, resolved, editor, storeSearchText)
     }
 
     /** Speaker-only media could be an attacker's audio (H3). Headphones make it personal. */
@@ -2285,6 +2300,7 @@ class VoiceAgentService : Service(), LiveListener {
         val gateLimitHit = if (!readOnlyTool && call.name in SCREEN_CHANGING_TOOLS && call.name != "wait") {
             requests.overActionLimit()
         } else false
+        var verifiedStoreSearch = false
         if (gateCheck != null && gateTarget != null) {
             val untrustedAudio = audioUntrusted()
             val verdict = ToolGate.verdict(
@@ -2355,10 +2371,9 @@ class VoiceAgentService : Service(), LiveListener {
             val floor = maxOf(intrinsic, controlFloor, if (genericButton) prior?.risk ?: Risk.NONE else Risk.NONE)
             val declaredScope = if (genericButton && prior != null) maxOf(risk.scope, prior.scope) else risk.scope
             val scope = if (maxOf(risk.risk, floor) == Risk.DELETE) ActionRisk.scope(declaredScope, labels, call.name) else declaredScope
+            verifiedStoreSearch = gateCheck.isStoreSearch(controls, policyRequest, stage != null)
             val unknown = call.name in CONTROL_INPUT_TOOLS &&
-                (ActionRisk.unknownInSensitiveApp(targetApp, labels, controlFloor) ||
-                    (controlFloor == Risk.NONE && labels.any { RiskyActions.isRisky(it) &&
-                        !ActionRisk.genericConfirmation(listOf(it)) }))
+                ActionRisk.needsControlReview(targetApp, labels, controlFloor, verifiedStoreSearch)
             val exact = when (maxOf(risk.risk, floor)) {
                 Risk.SEND -> ActionRisk.exactSend(policyRequest, pendingSend?.header, pendingSend?.draft)
                 Risk.DELETE -> {
@@ -2508,6 +2523,11 @@ class VoiceAgentService : Service(), LiveListener {
                 val recheck = resolveGate(call, gateCall, acc, gateBlockedApps)
                 if (recheck.target.key != gateTarget.key) {
                     return ActionResult(false, "The target control changed before acting. Stop and inspect.", 0L)
+                }
+                if (verifiedStoreSearch && (recheck.storeSearchText != gateCheck.storeSearchText ||
+                        !recheck.isStoreSearch(acc.riskLabels(recheck.resolved), policyRequest,
+                            acc.dialogKey(recheck.target.packageName, recheck.resolved?.windowId) != null))) {
+                    return ActionResult(false, "The Play Store search changed before acting. Inspect the current screen.", 0L)
                 }
                 if (recheck.resolved != null) gateResolved = recheck.resolved
             }
