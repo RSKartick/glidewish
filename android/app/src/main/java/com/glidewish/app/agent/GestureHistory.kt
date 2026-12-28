@@ -10,6 +10,8 @@ internal data class HoldTarget(val app: String, val label: String, val x: Float,
 
 /** Lives until fresh user input starts a request, including across model follow-up calls. */
 internal class GestureHistory {
+    var playStoreSearch: String? = null
+
     var localDeleteFinished = false
         private set
 

@@ -8,6 +8,7 @@ import androidx.core.net.toUri
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -17,6 +18,7 @@ import android.graphics.Path
 import android.graphics.Point
 import android.graphics.Rect
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -37,6 +39,7 @@ import com.glidewish.app.agent.OutcomeChecks
 import com.glidewish.app.agent.ChatChecks
 import com.glidewish.app.util.Coordinates
 import com.glidewish.app.agent.PolicyRules
+import com.glidewish.app.agent.PlayStoreSearch
 import com.glidewish.app.agent.RiskyActions
 import com.glidewish.app.agent.PermissionChoice
 import com.glidewish.app.agent.RuntimePermission
@@ -2252,6 +2255,35 @@ class GlidewishAccessibilityService : AccessibilityService() {
         launcherApps().map {
             com.glidewish.app.agent.EarlyLaunch.App(it.label, it.packageName, PrivacyRules.browserApp(it.packageName))
         }.distinctBy { it.packageName to it.label }
+
+    internal suspend fun openPlayStoreSearch(query: String): ActionResult? {
+        val store = PlayStoreSearch.PACKAGE
+        val blocked = AppSettings.blockedApps(this)
+        if (PrivacyRules.protectedApp(store, blocked) || PrivacyRules.protectedApp(appLabel(store), blocked)) return null
+        val uri = Uri.Builder().scheme("https").authority("play.google.com")
+            .appendPath("store").appendPath("search")
+            .appendQueryParameter("q", query).appendQueryParameter("c", "apps").build()
+        val intent = Intent(Intent.ACTION_VIEW, uri).setPackage(store).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            return null
+        } catch (_: SecurityException) {
+            return null
+        }
+        val verified = OutcomeChecks.stable(true) {
+            val root = rootInActiveWindow?.takeIf { it.packageName?.toString() == store }
+                ?: return@stable false
+            val nodes = mutableListOf<AccessibilityNodeInfo>()
+            collectNodes(root, nodes, 0)
+            nodes.any { it.isVisibleToUser && !it.isEditable && !it.isPassword &&
+                it.text?.toString()?.trim().equals(query, ignoreCase = true) }
+        }
+        val message = if (verified) "Play Store search for \"$query\" is visible."
+            else "Play Store search for \"$query\" was requested. Wait for the results to load."
+        return ActionResult(true, "$message Inspect the results and verify the app before tapping Install.",
+            180L, verified = verified)
+    }
 
     suspend fun openApp(app: String): ActionResult {
         val query = app.trim().trimEnd('.')

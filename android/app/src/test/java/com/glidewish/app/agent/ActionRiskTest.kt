@@ -153,4 +153,37 @@ class ActionRiskTest {
         assertEquals(Verdict.CONFIRM, ToolGate.verdict(typing, search, request, "com.glidewish.app", audioUntrusted = true))
         assertEquals(Verdict.CONFIRM, ToolGate.verdict(typing, search, request, "com.glidewish.app", overActionLimit = true))
     }
+
+    @Test fun explicitInstallRequestsOpenPlayStoreResultsWithTheUserNamedQuery() {
+        val store = GateTarget(packageName = PlayStoreSearch.PACKAGE, key = "observed-search")
+        val request = "Let's open the Play Store and install Telegram"
+        val launch = GateCall("open_app")
+        assertEquals("Telegram", PlayStoreSearch.installQuery(launch, GateTarget(), emptyList(),
+            request, "Play Store", "example.launcher"))
+        assertEquals("Telegram", PlayStoreSearch.installQuery(launch, store, emptyList(),
+            "Open Play Store, search for Telegram and install it", "Google Play Store", store.packageName))
+        assertEquals("Telegram", PlayStoreSearch.installQuery(GateCall("tap_text"), store, listOf("Search Google Play"),
+            request, "", store.packageName))
+        assertEquals("Telegram", PlayStoreSearch.installQuery(GateCall("type_text", text = "telegram"),
+            store, emptyList(), request, "", store.packageName))
+        assertEquals("Telegram", PlayStoreSearch.installQuery(GateCall("press_key", key = "ENTER"),
+            store.copy(isSearchField = true, fieldText = "Telegram"), emptyList(), request, "", store.packageName))
+    }
+
+    @Test fun playStoreInstallSearchNeverHandlesTheInstallControlOrAnUnrequestedQuery() {
+        val store = GateTarget(packageName = PlayStoreSearch.PACKAGE, key = "observed-control")
+        val request = "Open Play Store and install Telegram"
+        val launch = GateCall("open_app")
+        assertNull(PlayStoreSearch.installQuery(GateCall("tap_text", text = "Install"), store, listOf("Install"),
+            request, "", store.packageName))
+        assertNull(PlayStoreSearch.installQuery(GateCall("type_text", text = "Telegram X"), store, emptyList(),
+            request, "", store.packageName))
+        assertNull(PlayStoreSearch.installQuery(GateCall("type_text", text = "Telegram"), store, emptyList(),
+            request, "", "example.otherapp"))
+        assertNull(PlayStoreSearch.installQuery(launch, store, emptyList(), request, "Telegram", store.packageName))
+        assertNull(PlayStoreSearch.installQuery(launch, store, emptyList(),
+            "Open Play Store but don't install Telegram", "Play Store", store.packageName))
+        assertNull(PlayStoreSearch.installQuery(launch, store, emptyList(),
+            "Install Telegram and then install Signal", "Play Store", store.packageName))
+    }
 }

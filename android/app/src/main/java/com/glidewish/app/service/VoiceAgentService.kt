@@ -2366,6 +2366,25 @@ class VoiceAgentService : Service(), LiveListener {
             val controlFloor = ActionRisk.floor(labels, gateResolved?.clickable?.isCheckable == true)
             val targetApp = gateTarget.packageName
             val stage = acc.dialogKey(targetApp, gateResolved?.windowId)
+            val storeQuery = if (stage == null && !untrustedAudio && !gateLimitHit) {
+                PlayStoreSearch.installQuery(
+                    gateCall, gateTarget, controls, policyRequest, call.args.optString("app"), acc.topPackageName(),
+                )
+            } else null
+            if (storeQuery != null) {
+                if (history.playStoreSearch.equals(storeQuery, ignoreCase = true))
+                    return ActionResult(false, "This Play Store search already opened. Inspect its results.", 0L)
+                history.playStoreSearch = storeQuery
+                val search = acc.openPlayStoreSearch(storeQuery)
+                if (search != null) {
+                    selection = null
+                    attachment = null
+                    lastHomeApp = null
+                    logReason(if (search.verified) "PLAY_STORE_SEARCH_VERIFIED" else "PLAY_STORE_SEARCH_OPENED")
+                    return search
+                }
+                history.playStoreSearch = null
+            }
             val genericButton = ActionRisk.genericConfirmation(controls)
             val prior = approvals.expectedInDialog(targetApp, stage)
             val floor = maxOf(intrinsic, controlFloor, if (genericButton) prior?.risk ?: Risk.NONE else Risk.NONE)
