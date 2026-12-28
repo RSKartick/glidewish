@@ -870,6 +870,7 @@ class VoiceAgentService : Service(), LiveListener {
     }
 
     private fun cancelCurrentRequest() {
+        GlidewishAccessibilityService.instance?.clearMarks()
         val unanswered = batches.filterKeys { it.isActive }.values.flatten()
         approvals.clearChain()
         onInterrupted()
