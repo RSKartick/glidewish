@@ -1953,7 +1953,7 @@ class VoiceAgentService : Service(), LiveListener {
                 "tap", "tap_text" -> if (resolved?.clickable == null) null else {
                     acc.searchEditorText(target.packageName, runCatching { acc.fieldState() }.getOrNull())
                 }
-                "type_text" -> acc.searchEditorText(target.packageName, editor)
+                "type_text", "press_key" -> acc.searchEditorText(target.packageName, editor)
                 else -> null
             }
         } else null
@@ -2351,7 +2351,6 @@ class VoiceAgentService : Service(), LiveListener {
                     }
                 }
             }
-            val risk = requireNotNull(declared)
             val controls = acc.riskLabels(gateResolved)
             val labels = if (call.name == "set_toggle") gateTarget.labels else controls
             val isAttachmentSend = attachment != null && gateLabel in ATTACHMENT_SEND_LABELS
@@ -2366,9 +2365,10 @@ class VoiceAgentService : Service(), LiveListener {
             val controlFloor = ActionRisk.floor(labels, gateResolved?.clickable?.isCheckable == true)
             val targetApp = gateTarget.packageName
             val stage = acc.dialogKey(targetApp, gateResolved?.windowId)
-            val storeQuery = if (stage == null && !untrustedAudio && !gateLimitHit) {
+            val storeQuery = if (!untrustedAudio && !gateLimitHit) {
                 PlayStoreSearch.installQuery(
                     gateCall, gateTarget, controls, policyRequest, call.args.optString("app"), acc.topPackageName(),
+                    inDialog = stage != null,
                 )
             } else null
             if (storeQuery != null) {
@@ -2385,12 +2385,13 @@ class VoiceAgentService : Service(), LiveListener {
                 }
                 history.playStoreSearch = null
             }
+            verifiedStoreSearch = gateCheck.isStoreSearch(controls, policyRequest, stage != null)
+            val risk = PlayStoreSearch.editorRisk(gateCall, requireNotNull(declared), verifiedStoreSearch)
             val genericButton = ActionRisk.genericConfirmation(controls)
             val prior = approvals.expectedInDialog(targetApp, stage)
             val floor = maxOf(intrinsic, controlFloor, if (genericButton) prior?.risk ?: Risk.NONE else Risk.NONE)
             val declaredScope = if (genericButton && prior != null) maxOf(risk.scope, prior.scope) else risk.scope
             val scope = if (maxOf(risk.risk, floor) == Risk.DELETE) ActionRisk.scope(declaredScope, labels, call.name) else declaredScope
-            verifiedStoreSearch = gateCheck.isStoreSearch(controls, policyRequest, stage != null)
             val unknown = call.name in CONTROL_INPUT_TOOLS &&
                 ActionRisk.needsControlReview(targetApp, labels, controlFloor, verifiedStoreSearch)
             val exact = when (maxOf(risk.risk, floor)) {

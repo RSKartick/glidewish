@@ -5,9 +5,9 @@ internal object PlayStoreSearch {
     const val PACKAGE = "com.android.vending"
     private const val STORE_NAME = """(?:the )?(?:(?:google )?play store|google play)"""
     private val requestPattern = Regex(
-        """^(?:(?:please|can you|could you|would you|let's|let) )*""" +
-            """(?:(?:open(?: up)?|launch|go to) $STORE_NAME(?:[,.]| and(?: then)?| then)? )?""" +
-            """(?<verb>install|download|find|look up|search(?: for)?) (?<app>.+?)""" +
+        """^(?:(?:please|just|can you|could you|would you|let's|let) )*""" +
+            """(?:(?:open(?: up)?|launch|go to) $STORE_NAME[,.]?(?: and(?: then)?| then)? )?""" +
+            """(?<verb>install|download|find|look up|search(?: for)?) (?:the app (?:called|named) )?(?<app>.+?)""" +
             """(?: (?:on|in|from) $STORE_NAME)?""" +
             """(?<installAfter>,? (?:and(?: then)?|then) install it)?(?: for me)?(?:,? please)?$""",
         RegexOption.IGNORE_CASE,
@@ -38,7 +38,12 @@ internal object PlayStoreSearch {
         request: String,
         openedApp: String,
         foreground: String,
+        inDialog: Boolean = false,
     ): String? {
+        // A Store-owned search editor can be in a dialog. Opening read-only search
+        // results here avoids typing into that dialog or submitting its current input.
+        val editorAction = call.name == "type_text" || call.isEnter
+        if (inDialog && (!editorAction || !isStore(target.packageName))) return null
         val parsed = parse(request) ?: return null
         val verb = parsed.groups["verb"]?.value.orEmpty()
         if (!verb.equals("install", true) && !verb.equals("download", true) && parsed.groups["installAfter"] == null)
@@ -49,7 +54,7 @@ internal object PlayStoreSearch {
                 setOf("playstore", "googleplay", "googleplaystore", "comandroidvending", "comgoogleandroidvending")
             "tap", "tap_text" -> isStore(foreground) && isStore(target.packageName) &&
                 target.key.isNotBlank() && !target.ambiguous && !target.partialRisky && searchControl(controls)
-            "type_text" -> isStore(foreground) && matchesApp(call.text, query)
+            "type_text" -> isStore(foreground) && isStore(target.packageName) && matchesApp(call.text, query)
             "press_key" -> call.isEnter && isStore(foreground) && isStore(target.packageName) &&
                 target.isSearchField && matchesApp(target.fieldText, query)
             else -> false
@@ -65,17 +70,21 @@ internal object PlayStoreSearch {
         editorText: String?,
         inDialog: Boolean,
     ): Boolean {
-        if (!isStore(target.packageName) || target.key.isBlank() || target.ambiguous ||
-            target.partialRisky || inDialog) return false
+        if (!isStore(target.packageName) || target.key.isBlank() || target.ambiguous || target.partialRisky) return false
         val namedApp = parse(request)?.let(::namedApp) ?: return false
+        val verifiedEditor = target.isSearchField && !target.isAddressBar && editorText != null
         return when (call.name) {
-            "tap", "tap_text" -> searchControl(controls) &&
+            "tap", "tap_text" -> !inDialog && searchControl(controls) &&
                 (editorText.isNullOrBlank() || matchesApp(editorText, namedApp))
-            "type_text" -> target.isSearchField && !target.isAddressBar && editorText != null &&
-                matchesApp(call.text, namedApp)
+            "type_text" -> verifiedEditor && matchesApp(call.text, namedApp)
+            "press_key" -> call.isEnter && verifiedEditor && matchesApp(editorText.orEmpty(), namedApp)
             else -> false
         }
     }
+
+    fun editorRisk(call: GateCall, declaration: RiskDeclaration, verifiedSearch: Boolean): RiskDeclaration =
+        if (verifiedSearch && (call.name == "type_text" || call.isEnter)) declaration.copy(risk = Risk.NONE)
+        else declaration
 
     private fun parse(request: String): MatchResult? =
         requestPattern.matchEntire(request.replace('’', '\'').replace(Regex("\\s+"), " ").trim().trimEnd('.', '!', '?'))

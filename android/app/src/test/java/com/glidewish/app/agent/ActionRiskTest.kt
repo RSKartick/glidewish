@@ -186,4 +186,36 @@ class ActionRiskTest {
         assertNull(PlayStoreSearch.installQuery(launch, store, emptyList(),
             "Install Telegram and then install Signal", "Play Store", store.packageName))
     }
+
+    @Test fun playStoreSearchEditorStillWorksWhenStorePresentsADialog() {
+        val editor = GateTarget(packageName = PlayStoreSearch.PACKAGE, key = "focused-editor", isSearchField = true)
+        val request = "Let open Play Store and install Telegram"
+        val typing = GateCall("type_text", text = "Telegram")
+        assertEquals("Telegram", PlayStoreSearch.installQuery(typing, editor, emptyList(), request, "",
+            editor.packageName, inDialog = true))
+        assertEquals("Telegram", PlayStoreSearch.installQuery(typing, editor, emptyList(),
+            "Let's open Play Store, and install the app called Telegram.", "", editor.packageName, inDialog = true))
+        assertNull(PlayStoreSearch.installQuery(typing, editor.copy(packageName = "com.android.packageinstaller"),
+            emptyList(), request, "", editor.packageName, inDialog = true))
+        assertTrue(PlayStoreSearch.authorizes(typing, editor, emptyList(), request, "", inDialog = true))
+    }
+
+    @Test fun observedPlayStoreSearchTypingAndEnterKeepTheirLocalRisk() {
+        val editor = GateTarget(packageName = PlayStoreSearch.PACKAGE, key = "focused-editor", isSearchField = true)
+        val request = "Install Telegram"
+        val typing = GateCall("type_text", text = "Telegram")
+        val enter = GateCall("press_key", key = "ENTER")
+        val mistaken = none.copy(risk = Risk.SECURITY)
+        for (call in listOf(typing, enter)) {
+            val verified = PlayStoreSearch.authorizes(call, editor, emptyList(), request, "Telegram", inDialog = true)
+            assertTrue(verified)
+            val risk = PlayStoreSearch.editorRisk(call, mistaken, verified)
+            assertEquals(Risk.NONE, risk.risk)
+            assertFalse(ActionRisk.decide(risk, Risk.NONE, ActionScope.ONE, outsideText = true).ask)
+        }
+        val unrequested = PlayStoreSearch.authorizes(enter, editor, emptyList(), request, "Signal", inDialog = true)
+        assertFalse(unrequested)
+        assertTrue(ActionRisk.decide(PlayStoreSearch.editorRisk(enter, mistaken, unrequested), Risk.NONE, ActionScope.ONE).ask)
+        assertEquals(mistaken, PlayStoreSearch.editorRisk(GateCall("tap_text", text = "Install"), mistaken, true))
+    }
 }
