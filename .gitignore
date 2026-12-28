@@ -7,5 +7,27 @@
 key.properties
 keystore.properties
 
+# IDE and editor files
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+
+# Gradle and Android build output
+.gradle/
+**/build/
+local.properties
+.kotlin/
+.cxx/
+.externalNativeBuild/
+*.apk
+*.apks
+*.aab
+*.hprof
+*.log
+
+# OS metadata
 .DS_Store
 Thumbs.db
