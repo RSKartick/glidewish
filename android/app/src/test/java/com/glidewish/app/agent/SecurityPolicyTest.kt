@@ -259,8 +259,13 @@ class SecurityPolicyTest {
         assertEquals("install telegram", PolicyRules.stripAddressing("glide, just install telegram"))
         assertEquals("disable bluetooth", PolicyRules.stripAddressing("OK glide, disable bluetooth"))
         assertEquals("open brave and search", PolicyRules.stripAddressing("OK glide, open brave and search"))
+        assertEquals(
+            "instead of Snapchat I want to install Telegram now",
+            PolicyRules.stripAddressing("Hey Glide, actually instead of Snapchat I want to install Telegram now"),
+        )
         // "glide" as the task's own verb is never stripped.
         assertEquals("glide through my photos", PolicyRules.stripAddressing("glide through my photos"))
+        assertEquals("glide instead of walking", PolicyRules.stripAddressing("glide instead of walking"))
         assertEquals("glide", PolicyRules.stripAddressing("glide"))
         // Ordinary requests pass through unchanged.
         assertEquals("open settings", PolicyRules.stripAddressing("open settings"))

@@ -132,15 +132,17 @@ object PolicyRules {
     fun isQuickTile(name: String): Boolean = normalize(name) in QUICK_TILES
 
     // A spoken request may begin by addressing the assistant. It is stripped only when a
-    // task verb follows, so "glide install telegram" becomes "install telegram" while a
-    // sentence using "glide" as its own verb ("glide through my photos") is untouched.
+    // task verb follows (possibly after a contrast lead-in such as "instead of X"), so
+    // "glide install telegram" becomes "install telegram" while a sentence using "glide"
+    // as its own verb ("glide through my photos") is untouched.
+    private const val TASK_VERBS = """open|launch|start|install|download|search|find|look|send|text|message|dm|reply|type|write|""" +
+        """delete|remove|erase|clear|play|pause|set|turn|toggle|enable|disable|go|call|dial|show|check|read|""" +
+        """close|swipe|scroll|tap|take|give|make|create|add|mark|move|share|post|buy|order|pay"""
     private val addressing = Regex(
         """^\s*(?:(?:hey|hi|ok|okay|please|just|can you|could you|would you)\s+)*""" +
-            """(?:glidewish|glide)\b[,:;.!]?\s+(?:(?:please|just|now)\s+)?""" +
+            """(?:glidewish|glide)\b[,:;.!]?\s+(?:(?:please|just|now|actually|so|ok|okay)\s+)*""" +
             """(?=(?:can you\s+|could you\s+|would you\s+)?""" +
-            """(?:open|launch|start|install|download|search|find|look|send|text|message|dm|reply|type|write|""" +
-            """delete|remove|erase|clear|play|pause|set|turn|toggle|enable|disable|go|call|dial|show|check|read|""" +
-            """close|swipe|scroll|tap|take|give|make|create|add|mark|move|share|post|buy|order|pay)\b)""",
+            """(?:(?:$TASK_VERBS)\b|(?:instead\s+of|rather\s+than)\b[^.!?]{0,100}?\b(?:$TASK_VERBS)\b))""",
         RegexOption.IGNORE_CASE,
     )
 

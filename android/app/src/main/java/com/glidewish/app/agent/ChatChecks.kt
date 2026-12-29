@@ -4,6 +4,44 @@ data class Bubble(val text: String, val top: Int, val bottom: Int, val selected:
 
 object ChatChecks {
     data class DeleteTarget(val text: String, val order: String)
+    data class PreviousTarget(val text: String, val bubble: Bubble, val index: Int, val referenceIndex: Int)
+
+    private val previousReferencePattern = Regex(
+        """\b(?:the\s+)?(?:message|one|text)\s+(?:(?:that|which)\s+)?(?:(?:was|is|had\s+been)\s+)?""" +
+            """(?:sent|posted|written|shown|displayed)?\s*(?:right\s+|just\s+|immediately\s+)?before\s+""" +
+            """(?:the\s+|that\s+|this\s+|my\s+|your\s+)?(?:"(?<quoted>[^"\r\n]+)"|'(?<single>[^'\r\n]+)'|(?<plain>.+?))""" +
+            """\s*(?:message|text|one)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Extract the reference body from "the message sent before the <body> message". */
+    fun previousReference(request: String): String? {
+        val match = previousReferencePattern.find(request) ?: return null
+        val body = (match.groups["quoted"] ?: match.groups["single"] ?: match.groups["plain"])
+            ?.value?.trim()?.trim('"', '\'', '“', '”') ?: return null
+        return body.takeIf { it.isNotEmpty() && it.length <= 80 && it.none(Char::isISOControl) }
+    }
+
+    /** Resolve the immediately preceding visible message, failing on missing or ambiguous references. */
+    fun resolvePrevious(request: String, messages: List<Bubble>): PreviousTarget? {
+        val reference = previousReference(request) ?: return null
+        if (messages.isEmpty() || messages.any { it.selected }) return null
+        val ordered = messages.sortedBy { it.top }
+        if (ordered.zipWithNext().any { (a, b) -> a.bottom > b.top }) return null
+        val found = ordered.withIndex().filter { it.value.text.trim().equals(reference, ignoreCase = true) }
+            .singleOrNull() ?: return null
+        if (found.index == 0) return null
+        val target = ordered[found.index - 1]
+        return target.text.takeIf { it.isNotBlank() }?.let {
+            PreviousTarget(it, target, found.index - 1, found.index)
+        }
+    }
+
+    /** Verify that exactly the row at [index] disappeared without changing any other visible bubble. */
+    fun removedOne(before: List<String>, after: List<String>, index: Int): Boolean {
+        if (index !in before.indices || after.size != before.size - 1) return false
+        return after == before.filterIndexed { position, _ -> position != index }
+    }
 
     fun canPlanDeletes(targets: List<DeleteTarget>, visible: Map<String, List<Bubble>>): Boolean {
         if (targets.isEmpty()) return false

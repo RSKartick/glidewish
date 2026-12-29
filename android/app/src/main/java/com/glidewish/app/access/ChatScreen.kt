@@ -19,6 +19,7 @@ internal class ChatScreen(root: Node, nodes: List<Node>) {
     val window = root.windowId
     val whatsapp = owner == "com.whatsapp" || owner == "com.whatsapp.w4b"
     val signal = owner == "org.thoughtcrime.securesms"
+    val fixtureChat = owner == "com.glidewish.accuracylab"
     private val visible = nodes.filter { it.isVisibleToUser && !it.isPassword && it.windowId == window }
     private fun Node.id() = viewIdResourceName?.substringAfterLast('/')
     private fun Node.ancestors() = generateSequence(parent) { it.parent }.take(12)
@@ -155,7 +156,23 @@ internal class ChatScreen(root: Node, nodes: List<Node>) {
         return button("send")
     }
 
+    // Target Lab bubbles display "Author · time\nbody" in one long-clickable TextView.
+    private val fixtureMessages by lazy {
+        if (!fixtureChat) return@lazy emptyList()
+        visible.mapNotNull { node ->
+            if (!node.isLongClickable || !node.isEnabled || node.isEditable) return@mapNotNull null
+            val raw = node.text?.toString() ?: return@mapNotNull null
+            val split = raw.indexOf('\n')
+            if (split <= 0 || !raw.substring(0, split).contains(" · ")) return@mapNotNull null
+            val text = raw.substring(split + 1).trimEnd().takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val bounds = Rect().also(node::getBoundsInScreen)
+            if (bounds.isEmpty) return@mapNotNull null
+            Bubble(text, bounds.top, bounds.bottom) to node
+        }.distinct().sortedBy { it.first.top }
+    }
+
     private val targets by lazy {
+        if (fixtureChat) return@lazy fixtureMessages
         visible.mapNotNull { node ->
             val text = node.text?.toString()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val row = node.chain().firstOrNull { it.isLongClickable && it.isEnabled } ?: return@mapNotNull null
@@ -169,6 +186,14 @@ internal class ChatScreen(root: Node, nodes: List<Node>) {
             Bubble(text, bounds.top, bounds.bottom, selected) to row
         }.distinct()
     }
+
+    fun messageRows(): List<Pair<Bubble, Node>> =
+        if (fixtureChat) fixtureMessages else targets.sortedBy { it.first.top }
+
+    fun allMessages(): List<Bubble> = messageRows().map { it.first }
+
+    fun hasTitle(title: String): Boolean =
+        visible.any { node -> !node.isEditable && node.labels().any { it.equals(title.trim().lowercase(), true) } }
 
     /** Match only the quote preview inside the composer, never quotes in chat history. */
     fun signalQuote(): String? {
@@ -205,8 +230,17 @@ internal class ChatScreen(root: Node, nodes: List<Node>) {
             node.id() == "quote_text" && node.text?.toString() == original && node.ancestors().any { it == latest }
         }
     }
-    fun rows(text: String) = (if (signal) signalMessages else targets).map { it.first }.filter { it.text == text }
-    fun rowNodes(text: String) = targets.filter { it.first.text == text }.map { it.second }.toSet()
+    private fun fixtureBody(text: String): String {
+        if (!fixtureChat) return text
+        val trimmed = text.trimEnd()
+        val split = trimmed.indexOf('\n')
+        return if (split > 0 && trimmed.substring(0, split).contains(" · ")) trimmed.substring(split + 1).trimEnd()
+        else trimmed
+    }
+
+    fun rows(text: String) = (if (signal) signalMessages else targets).map { it.first }
+        .filter { it.text == fixtureBody(text) }
+    fun rowNodes(text: String) = targets.filter { it.first.text == fixtureBody(text) }.map { it.second }.toSet()
 
     private val historyList by lazy {
         if (!whatsapp) return@lazy null
@@ -283,12 +317,13 @@ internal class ChatScreen(root: Node, nodes: List<Node>) {
     }
     fun pick(text: String, order: String): Pair<Bubble, Node>? {
         if (hasDelete || targets.any { it.first.selected }) return null
-        val chosen = ChatChecks.pick(rows(text), text, order) ?: return null
+        val wanted = fixtureBody(text)
+        val chosen = ChatChecks.pick(rows(wanted), wanted, order) ?: return null
         return targets.singleOrNull { it.first == chosen }
     }
     fun pickKnownRow(text: String, row: Node): Pair<Bubble, Node>? {
         if (hasDelete || targets.any { it.first.selected }) return null
-        return targets.singleOrNull { it.first.text == text && it.second == row }
+        return targets.singleOrNull { it.first.text == fixtureBody(text) && it.second == row }
     }
     fun selectionAfter(before: List<Bubble>, target: Bubble, row: Node): Bubble? {
         val selected = targets.filter { it.first.selected }.map { it.second }.distinct().singleOrNull()

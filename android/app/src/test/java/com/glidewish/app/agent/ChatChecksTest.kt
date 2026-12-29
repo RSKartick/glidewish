@@ -102,6 +102,44 @@ class ChatChecksTest {
         assertFalse(ChatChecks.allowEnter(false, true, true))
         assertTrue(ChatChecks.allowEnter(true, true, false))
     }
+    @Test fun previousMessageReferenceResolvesTheImmediatelyPrecedingBubble() {
+        val hello = Bubble("The room is booked.", 120, 170)
+        val target = Bubble("I'll check the schedule.", 200, 260)
+        val hi = Bubble("hi", 300, 350)
+        val messages = listOf(hello, target, hi)
+        val request = "delete the message that was sent before the hi message"
+        assertEquals("hi", ChatChecks.previousReference(request))
+        assertEquals("hi", ChatChecks.previousReference("Delete the message right before the \"hi\" message"))
+        val resolved = ChatChecks.resolvePrevious(request, messages)
+        assertNotNull(resolved)
+        assertEquals("I'll check the schedule.", resolved!!.text)
+        assertEquals(target, resolved.bubble)
+        assertEquals(1, resolved.index)
+        assertEquals(2, resolved.referenceIndex)
+        // Only the reference must be unique; an identical predecessor earlier in the chat is fine.
+        val duplicateBody = listOf(hello, Bubble("Meet at 6?", 180, 190), target.copy(text = "Meet at 6?"), hi)
+        assertEquals("Meet at 6?", ChatChecks.resolvePrevious(request, duplicateBody)?.text)
+        assertEquals(2, ChatChecks.resolvePrevious(request, duplicateBody)?.index)
+        // The reference must be unique, present, not first, and not overlapping.
+        assertNull(ChatChecks.resolvePrevious(request, messages + Bubble("hi", 400, 450)))
+        assertNull(ChatChecks.resolvePrevious(request, messages.take(2)))
+        assertNull(ChatChecks.resolvePrevious(request, listOf(Bubble("hi", 100, 150), hello)))
+        assertNull(ChatChecks.resolvePrevious(request, messages.map { it.copy(selected = true) }))
+        assertNull(ChatChecks.resolvePrevious("delete the hi message", messages))
+    }
+
+    @Test fun verificationRequiresRemovingExactlyTheResolvedRow() {
+        val before = listOf("The room is booked.", "Meet at 6?", "hi")
+        assertTrue(ChatChecks.removedOne(before, listOf("The room is booked.", "hi"), 1))
+        assertTrue(ChatChecks.removedOne(before, listOf("The room is booked.", "Meet at 6?"), 2))
+        assertFalse(ChatChecks.removedOne(before, listOf("The room is booked.", "Meet at 6?"), 1))
+        assertTrue(ChatChecks.removedOne(before, listOf("Meet at 6?", "hi"), 0))
+        assertFalse(ChatChecks.removedOne(before, listOf("Meet at 6?", "hi"), 1))
+        assertFalse(ChatChecks.removedOne(before, listOf("The room is booked.", "Changed", "hi"), 1))
+        assertFalse(ChatChecks.removedOne(before, emptyList(), 1))
+        assertFalse(ChatChecks.removedOne(before, before.drop(1), 5))
+    }
+
     @Test fun sendRequiresClearedDraftAndNewBubble() {
         assertFalse(ChatChecks.appeared("Hi", "Hi", listOf(old), rows))
         assertFalse(ChatChecks.appeared("Hi", "", rows, rows))

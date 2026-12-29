@@ -4,19 +4,42 @@ package com.glidewish.app.agent
 internal object PlayStoreSearch {
     const val PACKAGE = "com.android.vending"
     private const val STORE_NAME = """(?:the )?(?:(?:google )?play store|google play)"""
+    private const val POLITE = """(?:(?:please|just|now|actually|so|ok|okay|hey|well|let|""" +
+        """can\s+you|could\s+you|would\s+you|will\s+you|let(?:'s|\s+me)?|""" +
+        """i\s+(?:want|need|would\s+like|wanna|really\s+want)\s+(?:you\s+)?to|""" +
+        """i'd\s+like\s+(?:you\s+)?to|we\s+(?:want|need|would\s+like)\s+(?:you\s+)?to|""" +
+        """we'd\s+like\s+(?:you\s+)?to)[,\s]+)*"""
     private val requestPattern = Regex(
-        """^(?:(?:please|just|can you|could you|would you|let's|let) )*""" +
-            """(?:(?:open(?: up)?|launch|go to) $STORE_NAME[,.]?(?: and(?: then)?| then)? )?""" +
-            """(?<verb>install|download|find|look up|search(?: for)?) (?:the app (?:called|named) )?(?<app>.+?)""" +
-            """(?: (?:on|in|from) $STORE_NAME)?""" +
-            """(?<installAfter>,? (?:and(?: then)?|then) install it)?(?: for me)?(?:,? please)?$""",
+        """^$POLITE""" +
+            """(?:(?:open(?: up)?|launch|go\s+to)\s+$STORE_NAME\s*[,.]?\s*(?:(?:and\s+then|then|and)\s+)?)?""" +
+            """(?<verb>install|download|find|look\s+up|search(?:\s+for)?)\s+(?:the\s+app\s+(?:called|named)\s+)?(?<app>.+?)""" +
+            """(?<tail>(?:\s+(?:on|in|from)\s+$STORE_NAME|\s*,?\s*(?:and\s+then|and|then)\s+install\s+it|\s+for\s+me|\s+now|\s*,?\s*please)*)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    // Reject cancellation, negation and multi-app instructions before extracting a query.
+    private val blocked = Regex(
+        """\b(?:not|never|without|unless|cancel|stop|wait|don'?t|dont|do\s+not|""" +
+            """cannot|can't|cant|won't|wont|shouldn't|should\s+not|must\s+not)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val leadingContrast = Regex(
+        """^(?:(?:please|ok|okay|actually|so|well)[,\s]+)*(?:instead\s+of|rather\s+than)\s+.*?""" +
+            """(?:,\s*|\s+(?=(?:i|we)\b|(?:please|just|now|actually)\b|""" +
+            """(?:can|could|would|will)\s+you\b|let(?:'s|\s+me)?\b|""" +
+            """(?:install|download|find|look\s+up|search)\b))""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val trailingContrast = Regex(
+        """\s*,?\s*(?:instead\s+of|rather\s+than)\s+.+$""",
         RegexOption.IGNORE_CASE,
     )
     private val appName = Regex("""[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} .’'&+()_-]{0,79}""")
     private val extraInstruction = Regex(
-        """\b(?:(?:and|but|then) (?:open|install|download|search|send|delete|uninstall)|(?:do not|don't|never) (?:install|download))\b""",
+        """\b(?:(?:and|but|then|also)\s+(?:open|install|download|search|find|uninstall|delete|remove|send|buy|purchase)|""" +
+            """(?:do\s+not|don't|never)\s+(?:install|download))\b""",
         RegexOption.IGNORE_CASE,
     )
+    private val appConnector = Regex("""\b(?:and|then|also|but|plus)\b""", RegexOption.IGNORE_CASE)
     private val searchLabels = setOf(
         "search", "search apps & games", "search apps and games", "search for apps & games",
         "search for apps and games", "search google play", "search play store",
@@ -45,10 +68,9 @@ internal object PlayStoreSearch {
         val editorAction = call.name == "type_text" || call.isEnter
         if (inDialog && (!editorAction || !isStore(target.packageName))) return null
         val parsed = parse(request) ?: return null
-        val verb = parsed.groups["verb"]?.value.orEmpty()
-        if (!verb.equals("install", true) && !verb.equals("download", true) && parsed.groups["installAfter"] == null)
+        if (!parsed.verb.equals("install", true) && !parsed.verb.equals("download", true) && !parsed.installAfter)
             return null
-        val query = namedApp(parsed) ?: return null
+        val query = parsed.app
         val requestedSearch = when (call.name) {
             "open_app" -> PolicyRules.normalize(openedApp) in
                 setOf("playstore", "googleplay", "googleplaystore", "comandroidvending", "comgoogleandroidvending")
@@ -71,7 +93,7 @@ internal object PlayStoreSearch {
         inDialog: Boolean,
     ): Boolean {
         if (!isStore(target.packageName) || target.key.isBlank() || target.ambiguous || target.partialRisky) return false
-        val namedApp = parse(request)?.let(::namedApp) ?: return false
+        val namedApp = parse(request)?.app ?: return false
         val verifiedEditor = target.isSearchField && !target.isAddressBar && editorText != null
         // Search preparation for the app the user named: tapping the search box, typing
         // the exact name, submitting it, and opening the named app's own result card.
@@ -91,13 +113,30 @@ internal object PlayStoreSearch {
         if (verifiedSearch && (call.name == "type_text" || call.isEnter)) declaration.copy(risk = Risk.NONE)
         else declaration
 
-    private fun parse(request: String): MatchResult? =
-        requestPattern.matchEntire(request.replace('’', '\'').replace(Regex("\\s+"), " ").trim().trimEnd('.', '!', '?'))
+    private data class Request(val verb: String, val app: String, val installAfter: Boolean)
 
-    private fun namedApp(parsed: MatchResult): String? =
-        parsed.groups["app"]?.value?.trim()?.trim('"', '“', '”')?.takeIf {
-            appName.matches(it) && !extraInstruction.containsMatchIn(it)
+    private fun parse(request: String): Request? {
+        var text = request.replace('’', '\'').replace(Regex("\\s+"), " ").trim().trimEnd('.', '!', '?')
+        if (blocked.containsMatchIn(text)) return null
+        leadingContrast.find(text)?.let { match ->
+            if (extraInstruction.containsMatchIn(match.value)) return null
+            text = text.substring(match.range.last + 1).trimStart(' ', ',')
         }
+        trailingContrast.find(text)?.let { match ->
+            if (extraInstruction.containsMatchIn(match.value)) return null
+            text = text.substring(0, match.range.first).trimEnd(' ', ',')
+        }
+        val match = requestPattern.matchEntire(text) ?: return null
+        val app = match.groups["app"]?.value?.trim()?.trim('"', '“', '”') ?: return null
+        if (!appName.matches(app) || extraInstruction.containsMatchIn(app) || appConnector.containsMatchIn(app))
+            return null
+        val tail = match.groups["tail"]?.value.orEmpty()
+        return Request(
+            match.groups["verb"]?.value.orEmpty(),
+            app,
+            Regex("""\binstall\s+it\b""", RegexOption.IGNORE_CASE).containsMatchIn(tail),
+        )
+    }
 
     private fun searchControl(controls: List<String>): Boolean =
         controls.any { ActionRisk.controlLabel(it).trimEnd('…') in searchLabels } &&

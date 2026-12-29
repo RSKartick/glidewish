@@ -136,6 +136,9 @@ internal object ActionRisk {
 
     fun exactDelete(request: String, target: String): Boolean {
         val command = deleteRequest.find(request) ?: return false
+        // A relative reference ("the message before the hi message") is resolved and
+        // verified against the visible chat before deletion, never by a bare word match.
+        if (ChatChecks.previousReference(request) != null) return false
         return !negation.containsMatchIn(request) && target.isNotBlank() &&
             containsWords(request.substring(command.range.last + 1), target)
     }

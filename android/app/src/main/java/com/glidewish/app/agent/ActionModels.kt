@@ -98,7 +98,7 @@ object ToolSchema {
         .put(
             declaration(
                 name = "delete_message",
-                description = "In the open WhatsApp conversation, delete one exact visible message for me. Use this once for a clear local deletion request when chat confirmation is off. Check the correct chat and message first. Do not preselect the message or call tap_text Delete afterward. Use UNIQUE for one visible match or NEWEST or OLDEST after verifying the relevant chat edge.",
+                description = "In the open WhatsApp or Target Lab chat conversation, delete one exact visible message for me. Use this once for a clear local deletion request. Check the correct chat and message first. Do not preselect the message or call tap_text Delete afterward. Use UNIQUE for one visible match or NEWEST or OLDEST after verifying the relevant chat edge. For a relative request such as the message sent before the hi message, target the immediately preceding chronological message (exact body text, or the reference body hi with UNIQUE); the phone resolves and verifies the same reference.",
                 properties = deleteMessageProperties(),
                 required = listOf("text", "order")
             )
@@ -106,7 +106,7 @@ object ToolSchema {
         .put(
             declaration(
                 name = "delete_messages",
-                description = "Delete multiple explicitly requested messages for me in one WhatsApp command when chat confirmation is off. Verify the conversation and every requested bubble before calling. Provide one item per visible message. Use UNIQUE for distinct text and NEWEST or OLDEST for identical bubbles at the verified edge. Do not preselect, split the list into tool calls, or repeat after an uncertain result.",
+                description = "Delete multiple explicitly requested messages for me in one supported chat command (WhatsApp or Target Lab chat). Verify the conversation and every requested bubble before calling. Provide one item per visible message. Use UNIQUE for distinct text and NEWEST or OLDEST for identical bubbles at the verified edge. Do not preselect, split the list into tool calls, or repeat after an uncertain result.",
                 properties = org.json.JSONObject().put(
                     "messages", property("ARRAY", "The exact list of messages the user asked to delete")
                         .put("items", org.json.JSONObject()
@@ -136,7 +136,7 @@ object ToolSchema {
         .put(
             declaration(
                 name = "select_message",
-                description = "Select one exact visible chat message. Use NEWEST for bottommost or OLDEST for topmost only after checking chat order and reaching the requested end. UNIQUE refuses duplicates. Check selection feedback before deletion.",
+                description = "Select one exact visible WhatsApp chat message for confirmation-gated deletion. In Target Lab chat, do not use this; use delete_message or delete_messages directly. Use NEWEST for bottommost or OLDEST for topmost only after checking chat order and reaching the requested end. UNIQUE refuses duplicates. Check selection feedback before deletion.",
                 properties = org.json.JSONObject()
                     .put("text", property("STRING", "Exact bubble text without sender or timestamp"))
                     .put("order", property("STRING", "NEWEST, OLDEST or UNIQUE")),

@@ -115,6 +115,37 @@ class ActionRiskTest {
         ))
     }
 
+    @Test fun contrastInstallRequestPreparesOnlyTheRequestedAppSearch() {
+        val request = "instead of Snapchat I want to install Telegram now"
+        val store = GateTarget(packageName = "com.android.vending", key = "visible-search")
+        val field = store.copy(isSearchField = true)
+        val searchLabels = listOf("Search apps & games")
+        assertTrue(PlayStoreSearch.authorizes(GateCall("tap_text", text = "Search apps & games"),
+            store, searchLabels, request, null, inDialog = false))
+        assertTrue(PlayStoreSearch.authorizes(GateCall("type_text", text = "Telegram"),
+            field, emptyList(), request, "", inDialog = false))
+        assertEquals("Telegram", PlayStoreSearch.installQuery(GateCall("open_app"), GateTarget(), emptyList(),
+            request, "Play Store", "example.launcher"))
+        assertEquals("Telegram", PlayStoreSearch.installQuery(GateCall("open_app"), GateTarget(), emptyList(),
+            "Rather than Snapchat, please install Telegram", "Play Store", "example.launcher"))
+        assertEquals("Telegram", PlayStoreSearch.installQuery(GateCall("open_app"), GateTarget(), emptyList(),
+            "Install Telegram instead of Snapchat", "Play Store", "example.launcher"))
+        assertEquals("Signal", PlayStoreSearch.installQuery(GateCall("open_app"), GateTarget(), emptyList(),
+            "Instead of Telegram install Signal", "Play Store", "example.launcher"))
+        assertEquals("Telegram", PlayStoreSearch.installQuery(GateCall("open_app"), GateTarget(), emptyList(),
+            PolicyRules.stripAddressing("Hey Glide, actually instead of Snapchat I want to install Telegram now"),
+            "Play Store", "example.launcher"))
+        assertFalse(PlayStoreSearch.authorizes(GateCall("type_text", text = "Snapchat"),
+            field, emptyList(), request, "", inDialog = false))
+        for (bad in listOf(
+            "Don't install Telegram instead of Snapchat",
+            "Wait before installing Telegram",
+            "Instead of Snapchat install Telegram and Signal",
+            "Instead of Snapchat I want to install Telegram and then install Signal",
+        )) assertNull(bad, PlayStoreSearch.installQuery(GateCall("open_app"), GateTarget(), emptyList(),
+            bad, "Play Store", "example.launcher"))
+    }
+
     @Test fun storeSearchPreparationRequiresObservedControlsAndMatchingQuery() {
         val store = GateTarget(packageName = "com.android.vending", key = "visible-search", isSearchField = true)
         val request = "Please search for Telegram on Google Play and install it"
@@ -256,6 +287,11 @@ class ActionRiskTest {
         assertFalse(ActionRisk.spokenText("Cancel, instead of hello there type goodbye", "hello there"))
         // Word boundaries are respected.
         assertFalse(ActionRisk.spokenText("Send Sam helloworld", "hello"))
+        // Temporal "before" stays non-authorizing for generic typing and bare deletion
+        // authorization; relative chat deletion resolves its target separately.
+        assertFalse(ActionRisk.spokenText("Type hello before the hi message", "hello"))
+        assertFalse(ActionRisk.exactChange("Turn flashlight off before the meeting", "Flashlight", "off"))
+        assertFalse(ActionRisk.exactDelete("Delete the message before the hi message", "hi"))
     }
 
     @Test fun typingStepOfASendTaskIsJudgedAsALocalChange() {

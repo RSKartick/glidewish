@@ -5,7 +5,18 @@ internal object ChatConfirmation {
     const val DEFAULT = false
 
     private val quotedMessage = Regex(""""[^"\r\n]*"|“[^”\r\n]*”|(?<!\w)'[^'\r\n]*'(?!\w)|‘[^’\r\n]*’""")
-    private val caution = Regex("""\b(?:no|not|never|don['’]?t|cancel|stop|wait|before|without|confirm|if|whether|unless|button|everyone)\b""")
+    private val caution = Regex("""\b(?:no|not|never|don['’]?t|cancel|stop|wait|without|confirm|if|whether|unless|button|everyone)\b""")
+    // "Before" is temporal in references such as "the message before the hi message",
+    // but still signals a pause/condition in "wait before deleting" or "before I change my mind".
+    private val beforeCaution = Regex(
+        """\b(?:wait|stop|pause|check|think|ask|confirm)\b[^.!?]{0,40}\bbefore\b|""" +
+            """\bbefore\s+(?:you\s+)?(?:do|deleting|sending|typing|writing|entering|changing|acting|proceeding|continuing|tapping|anything)\b|""" +
+            """\bbefore\s+(?:i|we|you|he|she|they|anyone|someone)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private fun beforeUnclear(request: String, words: String): Boolean =
+        beforeCaution.containsMatchIn(words) ||
+            (Regex("""\bbefore\b""").containsMatchIn(words) && ChatChecks.previousReference(request) == null)
     // Match a command clause, not a mention such as "read the text" or "type send".
     private const val COMMAND = """(?:^|[,.!]\s*|\b(?:and|then|now)\s+)(?:(?:please|can you|could you|would you|i want you to|just|go ahead and|in (?:this|that|the same|the current) chat)\s+)*"""
     private val send = Regex(COMMAND + """(?:send|text|reply|respond|write back)\b""")
@@ -49,7 +60,7 @@ internal object ChatConfirmation {
 
     fun allowsMyMessagesToday(request: String): Boolean {
         val words = quotedMessage.replace(request.trim().lowercase(), "…")
-        return !caution.containsMatchIn(words) && myMessagesToday.containsMatchIn(words) &&
+        return !caution.containsMatchIn(words) && !beforeUnclear(request, words) && myMessagesToday.containsMatchIn(words) &&
             !Regex("""\b(?:across|every chat|all chats|all conversations|yesterday|except|other than)\b""").containsMatchIn(words)
     }
 
@@ -72,7 +83,7 @@ internal object ChatConfirmation {
     ): Boolean {
         // Quoted text is the message body, so it neither grants nor withdraws permission.
         val words = quotedMessage.replace(request.trim().lowercase(), "…")
-        if (enabled || extraRisk || caution.containsMatchIn(words)) return false
+        if (enabled || extraRisk || caution.containsMatchIn(words) || beforeUnclear(request, words)) return false
         return when (action) {
             "send" -> textChat && (send.containsMatchIn(words) || message.containsMatchIn(words))
             "delete" -> localDelete && delete.containsMatchIn(words) && !bulkDelete.containsMatchIn(words)

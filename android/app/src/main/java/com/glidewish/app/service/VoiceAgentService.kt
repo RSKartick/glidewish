@@ -1406,6 +1406,8 @@ class VoiceAgentService : Service(), LiveListener {
     ): ActionResult {
         selection = null
         val screen = acc.chatScreen() ?: return ActionResult(false, "Chat unavailable")
+        if (screen.fixtureChat)
+            return ActionResult(false, "Target Lab chat has no selection toolbar. Use delete_message or delete_messages to handle deletion for me.")
         val order = call.args.optString("order").uppercase(Locale.ROOT)
         val text = call.args.optString("text")
         if (!orderPreflighted && !ChatChecks.consistentOrder(currentUserRequest, order)) {
@@ -1549,8 +1551,8 @@ class VoiceAgentService : Service(), LiveListener {
         call: ToolCall, acc: GlidewishAccessibilityService, request: String, history: GestureHistory,
         extraRisk: Boolean,
     ): ActionResult {
-        val chat = acc.chatScreen()?.takeIf { it.whatsapp }
-            ?: return ActionResult(false, "Open the intended WhatsApp conversation before deleting a message.")
+        val chat = acc.chatScreen()?.takeIf { it.whatsapp || it.fixtureChat }
+            ?: return ActionResult(false, "Open the intended chat conversation before deleting a message.")
         if (!ChatConfirmation.direct(request, "delete", localDelete = true, extraRisk = extraRisk) ||
             !directChatStillAllowed(request, history)) {
             logReason("CHAT_REQUEST_NOT_ELIGIBLE")
@@ -1570,6 +1572,19 @@ class VoiceAgentService : Service(), LiveListener {
         }
         if (!ChatConfirmation.allowsLocalDeleteCount(request, targetCalls.size))
             return ActionResult(false, "The deletion count does not match the request. Use delete_messages for the complete requested list.")
+        val reference = ChatChecks.previousReference(request)
+        val previous = reference?.let { ref ->
+            if (batch || targetCalls.size != 1)
+                return ActionResult(false, "Only the one message immediately before \"$ref\" was requested. Nothing deleted.")
+            val resolved = ChatChecks.resolvePrevious(request, chat.allMessages())
+                ?: return ActionResult(false, "Could not identify one unambiguous visible message immediately before \"$ref\". Nothing deleted.")
+            val asked = targetCalls.single().args.optString("text").trim()
+            if (!asked.equals(resolved.text, true) && !asked.equals(ref, true))
+                return ActionResult(false, "The requested target is not the message immediately before \"$ref\". Nothing deleted.")
+            resolved
+        }
+        if (chat.fixtureChat)
+            return deleteFixtureMessages(acc, request, history, chat, targetCalls, previous)
         val conversationHeader = if (batch) chat.conversationHeader else null
         if (batch) {
             val targets = targetCalls.map {
@@ -1587,6 +1602,8 @@ class VoiceAgentService : Service(), LiveListener {
             !it.dialog && it.owner == chat.owner && it.window == chat.window &&
                 it.expires > SystemClock.elapsedRealtime() && ChatChecks.consistentOrder(request, it.order)
         }
+        if (existing != null && previous != null)
+            return ActionResult(false, "A previous message selection is active. Stop and inspect before deleting the referenced message.")
         if (existing != null && !batch && !ChatChecks.resumesSelection(
                 existing.bubble, existing.order, call.args.optString("text"),
                 call.args.optString("order").uppercase(Locale.ROOT),
@@ -1613,7 +1630,20 @@ class VoiceAgentService : Service(), LiveListener {
                     return partial(verified, ActionResult(false, "The chat, request or action budget changed. Stopped."))
                 }
                 val ticket = existing ?: run {
-                    val selected = selectMessage(targetCall, acc, atomicDelete = true, orderPreflighted = batch)
+                    val selected = if (previous != null) {
+                        val current = acc.chatScreen()?.takeIf {
+                            it.owner == chat.owner && it.window == chat.window && it.whatsapp
+                        }
+                        val currentPrevious = current?.allMessages()?.let {
+                            ChatChecks.resolvePrevious(request, it)
+                        } ?: return partial(verified, ActionResult(false, "The referenced message changed or disappeared. Nothing deleted."))
+                        val row = current.messageRows().singleOrNull { it.first == currentPrevious.bubble }?.second
+                            ?: return partial(verified, ActionResult(false, "Could not locate the exact message before the reference. Nothing deleted."))
+                        val effective = targetCall.copy(args = JSONObject().put("text", currentPrevious.text).put("order", "UNIQUE"))
+                        selectMessage(effective, acc, atomicDelete = true, orderPreflighted = true, knownRow = row)
+                    } else {
+                        selectMessage(targetCall, acc, atomicDelete = true, orderPreflighted = batch)
+                    }
                     if (!selected.ok) {
                         logReason("CHAT_SELECTION_FAILED")
                         return partial(verified, selected)
@@ -1746,6 +1776,140 @@ class VoiceAgentService : Service(), LiveListener {
         }
         return ActionResult(true, "Delete for me was tapped once. Check the exact message before reporting deletion. Do not retry.",
             uncertain = true)
+    }
+
+    private suspend fun deleteFixtureMessages(
+        acc: GlidewishAccessibilityService, request: String, history: GestureHistory,
+        initial: com.glidewish.app.access.ChatScreen, targetCalls: List<ToolCall>,
+        previous: ChatChecks.PreviousTarget?,
+    ): ActionResult {
+        if (initial.hasDelete || initial.hasTitle("Message actions") || initial.hasTitle("Delete message"))
+            return ActionResult(false, "Close the open menu before deleting a message.")
+        if (!initial.hasChatComposer)
+            return ActionResult(false, "Open the chat with no message selected before choosing a new one.")
+        if (history.attemptedChatAction(initial.owner, "delete"))
+            return ActionResult(false, "This request already attempted deletion. Inspect the chat without repeating.")
+        if (previous == null && targetCalls.size > 1) {
+            val targets = targetCalls.map {
+                ChatChecks.DeleteTarget(it.args.optString("text").trim(), it.args.optString("order").uppercase(Locale.ROOT))
+            }
+            val visible = targets.map { it.text }.distinct().associateWith(initial::rows)
+            val duplicateOrderValid = targets.all {
+                visible.getValue(it.text).size <= 1 || ChatChecks.consistentOrder(request, it.order)
+            }
+            if (!duplicateOrderValid || !ChatChecks.canPlanDeletes(targets, visible))
+                return ActionResult(false, "The complete list could not be verified in this chat. Nothing was deleted.")
+        }
+        hideOverlaysForAction()
+        return try {
+            delay(50L)
+            var verified = 0
+            fun partial(result: ActionResult): ActionResult =
+                if (targetCalls.size <= 1) result else ActionResult(
+                    false, "Verified $verified of ${targetCalls.size} deletions. ${result.message}",
+                    uncertain = result.uncertain || verified > 0,
+                )
+            for ((index, targetCall) in targetCalls.withIndex()) {
+                if (!directChatStillAllowed(request, history) || screenIsHidden() ||
+                    (index > 0 && requests.overActionLimit()))
+                    return partial(ActionResult(false, "The chat, request or action budget changed. Stopped."))
+                val thread = acc.chatScreen()?.takeIf {
+                    it.fixtureChat && it.owner == initial.owner && it.window == initial.window &&
+                        it.hasChatComposer && !it.hasDelete &&
+                        !it.hasTitle("Message actions") && !it.hasTitle("Delete message")
+                } ?: return partial(ActionResult(false, "The chat changed or a dialog is open. No deletion attempted."))
+                val text = targetCall.args.optString("text").trim()
+                val order = targetCall.args.optString("order").uppercase(Locale.ROOT)
+                val pair = if (previous != null) {
+                    val currentPrevious = ChatChecks.resolvePrevious(request, thread.allMessages())
+                        ?: return partial(ActionResult(false, "The referenced message changed or disappeared. Nothing deleted."))
+                    val reference = ChatChecks.previousReference(request)
+                    if (!text.equals(currentPrevious.text, true) && !text.equals(reference, true))
+                        return partial(ActionResult(false, "The target is not the message before the reference. Nothing deleted."))
+                    thread.messageRows().singleOrNull { it.first == currentPrevious.bubble }
+                        ?: return partial(ActionResult(false, "Could not locate the exact message before the reference. Nothing deleted."))
+                } else {
+                    if (!ChatChecks.consistentOrder(request, order))
+                        return partial(ActionResult(false, "Message order conflicts with the request. No deletion attempted."))
+                    thread.pick(text, order)
+                        ?: return partial(ActionResult(false, "No unambiguous long-clickable message. Inspect the chat. Do not delete."))
+                }
+                val (targetBubble, targetRow) = pair
+                val rowsBefore = thread.messageRows()
+                val beforeOrdered = rowsBefore.map { it.first.text }
+                val targetIndex = rowsBefore.indexOfFirst { it.second == targetRow && it.first == targetBubble }
+                if (targetIndex < 0)
+                    return partial(ActionResult(false, "Could not identify the exact message row. Nothing deleted."))
+                if (!acc.holdChatMessage(targetRow))
+                    return partial(ActionResult(false, "Message long-press was rejected. Nothing deleted."))
+                var actionDialog: com.glidewish.app.access.ChatScreen? = null
+                var deleteOption: android.view.accessibility.AccessibilityNodeInfo? = null
+                val actionsReady = OutcomeChecks.stable(true, attempts = 16, pause = { delay(80L) }) {
+                    if (!directChatStillAllowed(request, history) || screenIsHidden()) return@stable false
+                    val dialog = acc.chatScreen()?.takeIf {
+                        it.fixtureChat && it.owner == initial.owner && it.window != initial.window &&
+                            it.hasTitle("Message actions")
+                    } ?: return@stable false
+                    val option = dialog.button("delete") ?: return@stable false
+                    actionDialog = dialog
+                    deleteOption = option
+                    true
+                }
+                if (!actionsReady || actionDialog == null || deleteOption == null)
+                    return partial(ActionResult(false, "The message actions menu did not show a unique Delete option. No deletion attempted."))
+                if (!directChatStillAllowed(request, history) || screenIsHidden())
+                    return partial(ActionResult(false, "The request or screen changed before Delete. Nothing deleted."))
+                if (index == 0 && !history.beginChatAction(initial.owner, "delete"))
+                    return partial(ActionResult(false, "Delete was already attempted for this request."))
+                if (!acc.activateButton(deleteOption!!, "delete"))
+                    return partial(ActionResult(false, "The Delete menu item was rejected. Nothing deleted."))
+                var scopeDialog: com.glidewish.app.access.ChatScreen? = null
+                var localOption: android.view.accessibility.AccessibilityNodeInfo? = null
+                val scopeReady = OutcomeChecks.stable(true, attempts = 16, pause = { delay(80L) }) {
+                    if (!directChatStillAllowed(request, history) || screenIsHidden()) return@stable false
+                    val dialog = acc.chatScreen()?.takeIf {
+                        it.fixtureChat && it.owner == initial.owner && it.window != initial.window &&
+                            it.hasTitle("Delete message")
+                    } ?: return@stable false
+                    val option = dialog.button("delete for me") ?: return@stable false
+                    scopeDialog = dialog
+                    localOption = option
+                    true
+                }
+                if (!scopeReady || scopeDialog == null || localOption == null)
+                    return partial(ActionResult(false, "Delete opened, but no stable Delete for me option was found. Stop and inspect. Do not retry.",
+                        uncertain = true))
+                if (!directChatStillAllowed(request, history) || screenIsHidden())
+                    return partial(ActionResult(false, "The request or screen changed before Delete for me. Stop and inspect.",
+                        uncertain = true))
+                if (!acc.activateButton(localOption!!, "delete for me"))
+                    return partial(ActionResult(false, "Delete for me could not be activated. Stop and inspect. Do not retry.",
+                        uncertain = true))
+                val removed = OutcomeChecks.stable(true, attempts = 16, pause = { delay(100L) }) {
+                    if (!directChatStillAllowed(request, history) || screenIsHidden()) return@stable false
+                    val after = acc.chatScreen()?.takeIf {
+                        it.fixtureChat && it.owner == initial.owner && it.window == initial.window &&
+                            it.hasChatComposer && !it.hasDelete &&
+                            !it.hasTitle("Message actions") && !it.hasTitle("Delete message")
+                    } ?: return@stable false
+                    ChatChecks.removedOne(beforeOrdered, after.allMessages().map { it.text }, targetIndex)
+                }
+                if (!removed)
+                    return partial(ActionResult(false, "Delete for me was tapped once, but the exact message disappearance was not verified. Stop and inspect. Do not retry.",
+                        uncertain = true))
+                verified++
+            }
+            ActionResult(
+                true,
+                if (targetCalls.size == 1 && previous != null) "Verified the message before the reference disappeared after Delete for me."
+                else "Verified $verified messages deleted for me.",
+                verified = true,
+            )
+        } finally {
+            if (history.attemptedChatAction(initial.owner, "delete")) history.finishLocalDelete()
+            selection = null
+            restoreOverlaysAfterAction()
+        }
     }
 
     private fun directChatStillAllowed(request: String, history: GestureHistory) =
@@ -2461,6 +2625,10 @@ class VoiceAgentService : Service(), LiveListener {
                             it.owner == chat.owner && it.window == chat.window &&
                                 (it.dialog || chat.stillSelected(it.bubble.text, it.row))
                         } != true) return ActionResult(false, "Selection changed. Nothing deleted.", 0L)
+                    val reference = ChatChecks.previousReference(policyRequest)
+                    if (chatAction == "delete" && selection?.dialog != true && reference != null &&
+                        selection?.bubble?.text?.trim().equals(reference, true) == true)
+                        return ActionResult(false, "The reference message itself is not the message before it. Nothing deleted.", 0L)
                     val sendTarget = pendingSend
                     if (sendTarget != null && chat.textChat) {
                         if (!history.beginTextSend(sendTarget, policyRequest))
@@ -2528,7 +2696,18 @@ class VoiceAgentService : Service(), LiveListener {
                     val selected = selection
                     val item = selected?.bubble?.text ?: if (localDelete) call.args.optString("text")
                         else ActionRisk.namedDeleteTarget(controls).orEmpty()
-                    ActionRisk.exactDelete(policyRequest, item) || (selected != null && selected.order != "UNIQUE" &&
+                    val reference = if (localDelete && call.name == "delete_message" && selected == null)
+                        ChatChecks.previousReference(policyRequest) else null
+                    val referenceExact = reference != null && run {
+                        val screen = acc.chatScreen()?.takeIf { it.whatsapp || it.fixtureChat } ?: return@run false
+                        val previous = ChatChecks.resolvePrevious(policyRequest, screen.allMessages()) ?: return@run false
+                        val asked = item.trim()
+                        (asked.equals(previous.text, true) || asked.equals(reference, true)) &&
+                            ChatConfirmation.direct(policyRequest, "delete", localDelete = true) &&
+                            ChatConfirmation.allowsLocalDeleteCount(policyRequest, 1)
+                    }
+                    ActionRisk.exactDelete(policyRequest, item) || referenceExact ||
+                        (selected != null && selected.order != "UNIQUE" &&
                         ChatConfirmation.direct(policyRequest, "delete", localDelete = true) &&
                         ChatChecks.consistentOrder(policyRequest, selected.order) &&
                         Regex("""(?i)\b(newest|oldest|first|last)\b""").containsMatchIn(policyRequest))

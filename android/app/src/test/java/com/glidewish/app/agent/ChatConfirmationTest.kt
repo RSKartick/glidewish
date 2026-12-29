@@ -75,4 +75,17 @@ class ChatConfirmationTest {
         assertFalse(ChatConfirmation.direct("Delete this chat", "delete", localDelete = true))
         assertFalse(ChatConfirmation.direct("Delete all messages", "delete", localDelete = true))
     }
+
+    @Test fun temporalBeforeReferenceIsDirectButPauseBeforeDeletingIsNot() {
+        val request = "delete the message that was sent before the hi message"
+        assertTrue(ChatConfirmation.direct(request, "delete", localDelete = true))
+        assertTrue(ChatConfirmation.allowsLocalDeleteCount(request, 1))
+        assertFalse(ChatConfirmation.allowsLocalDeleteCount(request, 2))
+        assertFalse(ChatConfirmation.direct("Wait before deleting the hi message", "delete", localDelete = true))
+        assertFalse(ChatConfirmation.direct("Delete the hi message before I change my mind", "delete", localDelete = true))
+        assertFalse(ChatConfirmation.direct("Think before deleting the hi message", "delete", localDelete = true))
+        assertFalse(ChatConfirmation.direct("Don't delete the message before the hi message", "delete", localDelete = true))
+        assertFalse(ChatConfirmation.direct("Delete the message before the meeting", "delete", localDelete = true))
+        assertFalse(ChatConfirmation.direct("Wait before deleting the message before the hi message", "delete", localDelete = true))
+    }
 }
