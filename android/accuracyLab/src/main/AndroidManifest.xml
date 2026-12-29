@@ -1,7 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
-    <application android:allowBackup="false" android:label="Target Lab"
+    <application android:allowBackup="false" android:label="@string/target_lab"
+        android:icon="@drawable/ic_target_lab"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".LabActivity" android:exported="true">
             <intent-filter>

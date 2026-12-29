@@ -5,13 +5,14 @@ import java.util.Locale
 
 /**
  * Deterministic label matching for tap_text. Exact and whole-word matches dominate; loose
- * substring matching is only allowed for longer queries so short words like "in" do not
- * accidentally select "Sign in" or "Invite".
+ * substring matching accepts shorter CJK queries while still excluding short Latin words
+ * such as "in" from matching "Sign in" or "Invite".
  */
 internal object LabelMatch {
     private val nonAlnum = Regex("""[^\p{L}\p{M}\p{N}]""")
     private val whitespace = Regex("\\s+")
     private val wordSplit = Regex("""[^\p{L}\p{M}\p{N}]+""")
+    private val cjk = Regex("[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]")
 
     /**
      * Case-fold and remove combining marks only from Latin letters, so labels such as
@@ -53,27 +54,37 @@ internal object LabelMatch {
         val nq = normalize(q)
         if (nl.isEmpty() || nq.isEmpty()) return 0
         if (nl == nq) return 960
+        // Recompose before counting because folding can expand Hangul syllables and voiced kana.
+        val composedQuery = Normalizer.normalize(nq, Normalizer.Form.NFC)
+        val cjkLength = if (cjk.containsMatchIn(composedQuery)) {
+            composedQuery.codePointCount(0, composedQuery.length)
+        } else {
+            0
+        }
+        val cjkSubstring = cjkLength >= 2
         val lWords = words(l)
         val qWords = words(q)
         if (qWords.isEmpty() || lWords.isEmpty()) return 0
-        if (nq.length < 3) return 0
-        // Query is a whole-word prefix of the label: "Send" -> "Send message".
-        if (lWords.size >= qWords.size && lWords.take(qWords.size) == qWords) {
-            return (820 - minOf(180, (l.length - q.length) * 2)).coerceAtLeast(620)
+        if (nq.length < 3 && !cjkSubstring) return 0
+        // Two-character CJK matches use substring scores below whole-word prefixes.
+        if (cjkLength != 2) {
+            // Query is a whole-word prefix of the label: "Send" -> "Send message".
+            if (lWords.size >= qWords.size && lWords.take(qWords.size) == qWords) {
+                return (820 - minOf(180, (l.length - q.length) * 2)).coerceAtLeast(620)
+            }
+            // Query appears as whole word(s) inside the label.
+            if (q.length >= 3 && lWords.windowed(qWords.size).any { it == qWords }) {
+                return (640 - minOf(160, (l.length - q.length) * 2)).coerceAtLeast(460)
+            }
+            // Query is a prefix of the first word (e.g. "Bluet" -> "Bluetooth").
+            if (q.length >= 3 && lWords.first().startsWith(q)) {
+                return (600 - minOf(160, (l.length - q.length) * 2)).coerceAtLeast(420)
+            }
         }
-        // Query appears as whole word(s) inside the label.
-        if (q.length >= 3 && lWords.windowed(qWords.size).any { it == qWords }) {
-            return (640 - minOf(160, (l.length - q.length) * 2)).coerceAtLeast(460)
-        }
-        // Query is a prefix of the first word (e.g. "Bluet" -> "Bluetooth").
-        if (q.length >= 3 && lWords.first().startsWith(q)) {
-            return (600 - minOf(160, (l.length - q.length) * 2)).coerceAtLeast(420)
-        }
-        // Substring only for reasonably long queries.
-        if (q.length >= 4 && l.contains(q)) {
+        if ((q.length >= 4 || cjkSubstring) && l.contains(q)) {
             return (520 - minOf(160, (l.length - q.length) * 2)).coerceAtLeast(340)
         }
-        if (nq.length >= 4 && nl.contains(nq)) {
+        if ((nq.length >= 4 || cjkSubstring) && nl.contains(nq)) {
             return (480 - minOf(160, (nl.length - nq.length) * 2)).coerceAtLeast(320)
         }
         // All query words are prefixes of label words (e.g. "set" -> "Settings").

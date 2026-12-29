@@ -4,14 +4,41 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PendingReviewTest {
-    @Test fun phonePanelCanAuthorizeWhileVoiceQuestionIsStillUnverified() {
+    @Test fun phonePanelCanAuthorizeWhileVoiceQuestionIsStillUnverified() = kotlinx.coroutines.runBlocking {
         val review = PendingReview<String>("Lock the phone", "Approve locking the phone?")
         assertFalse(review.chooseLocally(true))
         review.enableLocalChoice()
         assertFalse(review.resolve("approved=true"))
         assertTrue(review.chooseLocally(true))
-        assertFalse(review.chooseLocally(true))
+        assertTrue(review.answered)
+        assertTrue(review.questionDismissed)
+        assertFalse(review.asking)
+        assertTrue(review.turnDone.not())
+        assertEquals(true, review.resolution.await()?.local)
+        assertNull(review.resolution.await()?.call)
+        // A late spoken resolve_approval or question transcript cannot reopen or change it.
+        review.audioSent = true
+        review.transcribe("no", 100L)
+        assertFalse(review.resolve("approved=false"))
+        assertFalse(review.finishReplyTurn())
+        assertFalse(review.chooseLocally(false))
+        assertFalse(review.endQuestion())
+        assertFalse(review.enableMic(true))
+        review.markTurnDone()
+        assertTrue(review.turnDone)
         assertFalse(review.allows(true, 2_000L))
+    }
+
+    @Test fun panelDenialIsFinalAndKeepsTheLocalAnswer() = kotlinx.coroutines.runBlocking {
+        val review = question()
+        review.enableLocalChoice()
+        assertTrue(review.chooseLocally(false))
+        val response = review.resolution.await()
+        assertEquals(false, response?.local)
+        assertNull(response?.call)
+        assertTrue(review.questionDismissed)
+        assertFalse(review.chooseLocally(true))
+        assertFalse(review.resolve("approved=true"))
     }
 
     @Test fun noAnswerAndModelApprovalCannotReleaseLocalReview() = kotlinx.coroutines.runBlocking {

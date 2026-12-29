@@ -250,4 +250,55 @@ class SecurityPolicyTest {
         assertTrue(tapPrompt.contains("WhatsApp"))
         assertTrue(tapPrompt.contains("Send to Alex"))
     }
+
+    @Test
+    fun spokenAddressingIsStrippedBeforePolicyParsers() {
+        // Wake words / addressing phrases are removed only when a task verb follows.
+        assertEquals("install telegram", PolicyRules.stripAddressing("glide install telegram"))
+        assertEquals("install telegram", PolicyRules.stripAddressing("Hey Glidewish, install telegram"))
+        assertEquals("install telegram", PolicyRules.stripAddressing("glide, just install telegram"))
+        assertEquals("disable bluetooth", PolicyRules.stripAddressing("OK glide, disable bluetooth"))
+        assertEquals("open brave and search", PolicyRules.stripAddressing("OK glide, open brave and search"))
+        // "glide" as the task's own verb is never stripped.
+        assertEquals("glide through my photos", PolicyRules.stripAddressing("glide through my photos"))
+        assertEquals("glide", PolicyRules.stripAddressing("glide"))
+        // Ordinary requests pass through unchanged.
+        assertEquals("open settings", PolicyRules.stripAddressing("open settings"))
+        assertEquals("", PolicyRules.stripAddressing(""))
+    }
+
+    @Test
+    fun chunkedTranscriptsJoinOnWordBoundariesAndStripAsAWhole() {
+        // A wake word can land as its own chunk before the task is transcribed; the strip
+        // must run on the joined request, not only on the first chunk.
+        val tracker = RequestTracker()
+        tracker.onUserText("glide", 1_000L)
+        assertEquals("glide", tracker.text)
+        tracker.onUserText("install telegram", 1_100L)
+        assertEquals("install telegram", tracker.text)
+        // A chunk that already carries the trailing space does not double-space.
+        val spaced = RequestTracker()
+        spaced.onUserText("glide install ", 1_000L)
+        spaced.onUserText("telegram", 1_100L)
+        assertEquals("install telegram", spaced.text)
+        // Ordinary multi-chunk requests keep their words separated.
+        val plain = RequestTracker()
+        plain.onUserText("make a new", 1_000L)
+        plain.onUserText("note", 1_100L)
+        assertEquals("make a new note", plain.text)
+        // A wake phrase that was already stripped is never re-inserted by later chunks.
+        val splitWake = RequestTracker()
+        splitWake.onUserText("glide install", 1_000L)
+        assertEquals("install", splitWake.text)
+        splitWake.onUserText("telegram", 1_100L)
+        assertEquals("install telegram", splitWake.text)
+        val stagedWake = RequestTracker()
+        for ((i, chunk) in listOf("Hey", "glide", "install", "telegram").withIndex()) {
+            stagedWake.onUserText(chunk, 1_000L + i)
+        }
+        assertEquals("install telegram", stagedWake.text)
+        assertTrue(PolicyRules.isOnlyAddressing("glide"))
+        assertTrue(PolicyRules.isOnlyAddressing("Hey Glidewish,"))
+        assertFalse(PolicyRules.isOnlyAddressing("glide install"))
+    }
 }

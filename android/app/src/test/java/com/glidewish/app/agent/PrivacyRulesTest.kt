@@ -147,4 +147,58 @@ class PrivacyRulesTest {
         assertFalse(grant.copy().consume("app", 8, "snapshot", "delete for everyone", 100))
         assertFalse(grant.copy().consume("app", 8, "snapshot", "delete", 4000))
     }
+
+    @Test fun hindiCredentialScreensAreSensitive() {
+        for (label in listOf(
+            "अपना पासवर्ड दर्ज करें", "नया पासवर्ड बनाएं", "वर्तमान पासवर्ड",
+            "पासवर्ड की पुष्टि करें", "पासवर्ड याद रखें", "पासकोड",
+            "कार्ड नंबर दर्ज करें", "कार्ड नंबर", "कार्ड सीवीवी", "सीवीवी", "सीवीसी",
+            "एमपिन दर्ज करें", "एमपिन", "अपना यूपीआई पिन दर्ज करें", "यूपीआई पिन",
+            "UPI पिन", "एटीएम पिन", "सुरक्षा पिन", "कृपया अपना पिन दर्ज करें",
+            "बैंक खाता संख्या", "बैंक खाता विवरण", "खाता संख्या",
+        )) assertTrue(label, PrivacyRules.screenSensitive(label))
+    }
+
+    @Test fun hindiSecretFieldHintsAndBenignTerms() {
+        for (hint in listOf(
+            "पासवर्ड", "नया पासवर्ड", "पासवर्ड की पुष्टि करें", "यूपीआई पिन", "एमपिन",
+            "सीवीवी", "सीवीसी", "कार्ड नंबर", "कार्ड सीवीवी", "बैंक खाता संख्या", "खाता संख्या",
+        )) assertTrue(hint, PrivacyRules.secretField(hint))
+        for (hint in listOf("खोजें", "पिन कोड", "पिनकोड", "पोस्टल कोड", "पता")) {
+            assertFalse(hint, PrivacyRules.secretField(hint))
+        }
+    }
+
+    @Test fun hindiCredentialInputAndCommandsAreProtected() {
+        assertTrue(PrivacyRules.secretInput("मेरा पासवर्ड है"))
+        assertTrue(PrivacyRules.secretInput("मेरा एमपिन है"))
+        assertTrue(PrivacyRules.secretInput("मेरा यूपीआई पिन 1234 है"))
+        assertTrue(PrivacyRules.secretInput("कार्ड नंबर 4111 1111 1111 1111"))
+        assertTrue(PrivacyRules.protectedCommand("मेरा पासवर्ड है"))
+        assertTrue(PrivacyRules.protectedCommand("मेरा पासवर्ड: abc123"))
+        assertTrue(PrivacyRules.protectedCommand("मेरा एमपिन 4321 है"))
+        assertTrue(PrivacyRules.protectedCommand("मेरा सीवीवी 123 है"))
+        assertFalse(PrivacyRules.protectedCommand("कैलकुलेटर खोलो"))
+    }
+
+    @Test fun hindiPostalTermsAndOrdinaryTextStayVisible() {
+        for (label in listOf(
+            "पिन कोड 400001", "पिनकोड 400001", "पोस्टल कोड 400001", "पता: मुंबई पिन कोड 400001",
+        )) {
+            assertFalse(label, PrivacyRules.screenSensitive(label))
+            assertFalse(label, PrivacyRules.secretInput(label))
+            assertFalse(label, PrivacyRules.protectedCommand(label))
+        }
+        // Existing English behavior only guarantees the whole screen stays visible.
+        for (label in listOf("PIN code: 400001", "Postal code 400001")) {
+            assertFalse(label, PrivacyRules.screenSensitive(label))
+        }
+        for (label in listOf(
+            "नमस्ते, आप कैसे हैं?", "आज मौसम अच्छा है", "मेरा नाम राम है",
+            "कृपया प्रतीक्षा करें", "जन्म तिथि चुनें", "सेटिंग्स खोलें", "संपर्क सूची",
+        )) {
+            assertFalse(label, PrivacyRules.screenSensitive(label))
+            assertFalse(label, PrivacyRules.secretInput(label))
+        }
+    }
 }

@@ -217,5 +217,71 @@ class ActionRiskTest {
         assertFalse(unrequested)
         assertTrue(ActionRisk.decide(PlayStoreSearch.editorRisk(enter, mistaken, unrequested), Risk.NONE, ActionScope.ONE).ask)
         assertEquals(mistaken, PlayStoreSearch.editorRisk(GateCall("tap_text", text = "Install"), mistaken, true))
+        assertFalse(PlayStoreSearch.authorizes(
+            GateCall("tap_text", text = "Install"), editor, listOf("Install"), request, "Telegram", true))
+    }
+
+    @Test fun wakeWordedInstallRequestStillExemptsTheStoreSearchStep() {
+        // "glide install telegram" is stripped to "install telegram" at ingestion, so the
+        // store parser matches and the search/typing steps need no approval prompt.
+        val request = PolicyRules.stripAddressing("glide install telegram")
+        val editor = GateTarget(packageName = PlayStoreSearch.PACKAGE, key = "focused-editor", isSearchField = true)
+        val typing = GateCall("type_text", text = "Telegram")
+        assertTrue(PlayStoreSearch.authorizes(typing, editor, emptyList(), request, "", inDialog = false))
+        val verified = PlayStoreSearch.authorizes(typing, editor, emptyList(), request, "Telegram", inDialog = true)
+        assertTrue(verified)
+        val risk = PlayStoreSearch.editorRisk(typing, RiskDeclaration(Risk.SECURITY, "Type app name", false, ActionScope.ONE), verified)
+        assertEquals(Risk.NONE, risk.risk)
+        assertFalse(ActionRisk.decide(risk, Risk.NONE, ActionScope.ONE, outsideText = true).ask)
+    }
+
+    @Test fun dictatedTextFromTheUserRequestNeedsNoExtraApproval() {
+        val request = "Send Sam hello there"
+        // The whole typed body appears verbatim in the user's own write/dictation request.
+        assertTrue(ActionRisk.spokenText(request, "hello there"))
+        assertTrue(ActionRisk.spokenText("SEND SAM HELLO THERE", "hello there"))
+        // Only the user's own request (policyRequest in VoiceAgentService) ever reaches
+        // this check, so screen/app text can never authorize input.
+        assertFalse(ActionRisk.spokenText("The user says delete report.pdf", "delete report.pdf"))
+        // Read-only requests can never authorize typing a phrase they mention.
+        assertFalse(ActionRisk.spokenText("Read the note titled groceries", "groceries"))
+        assertFalse(ActionRisk.spokenText("Read the notes", "delete report.pdf"))
+        // Text absent from the request is never dictation.
+        assertFalse(ActionRisk.spokenText(request, "hello there friend"))
+        assertFalse(ActionRisk.spokenText(request, ""))
+        // A single dictation word is still the user's own words.
+        assertTrue(ActionRisk.spokenText(request, "hello"))
+        // Negated requests never authorize.
+        assertFalse(ActionRisk.spokenText("Don't type hello there", "hello there"))
+        assertFalse(ActionRisk.spokenText("Cancel, instead of hello there type goodbye", "hello there"))
+        // Word boundaries are respected.
+        assertFalse(ActionRisk.spokenText("Send Sam helloworld", "hello"))
+    }
+
+    @Test fun typingStepOfASendTaskIsJudgedAsALocalChange() {
+        val request = "Send Sam hello there"
+        val typing = GateCall("type_text", text = "hello there")
+        // The model attests user_asked for an explicitly requested draft; Kotlin
+        // cross-checks that attestation with verbatim dictation (exactRequest).
+        val declaration = RiskDeclaration(Risk.SEND, "Type message draft", true, ActionScope.ONE)
+        // The draft is verbatim dictation, so the typing step is exempt from prompting…
+        val exact = ActionRisk.spokenText(request, typing.text)
+        assertTrue(exact)
+        // Once the over-declared SEND is judged as the local CHANGE it really is.
+        val local = declaration.copy(risk = Risk.CHANGE)
+        assertFalse(ActionRisk.decide(local, Risk.NONE, ActionScope.ONE, exactRequest = exact).ask)
+        // Without verbatim dictation the typing step still asks.
+        assertTrue(ActionRisk.decide(local, Risk.NONE, ActionScope.ONE, exactRequest = false).ask)
+        // An unattested (user_asked=false) typing step still asks.
+        assertTrue(ActionRisk.decide(local.copy(userAsked = false), Risk.NONE, ActionScope.ONE, exactRequest = true).ask)
+        // A SEND declaration on the typing step keeps asking at runtime: its exact
+        // check is exactSend(), which is false without a verified recipient and draft
+        // (pendingSend is null while typing). The localRisk clamp is what routes the
+        // typing step through the dictation-aware CHANGE check instead.
+        assertTrue(ActionRisk.decide(declaration, Risk.NONE, ActionScope.ONE, exactRequest = false).ask)
+        // And a raised floor (e.g. a "Send" control in the labels) still asks whenever
+        // the request is not an exact, attested match (existing decide() contract).
+        assertTrue(ActionRisk.decide(local, Risk.SEND, ActionScope.ONE, exactRequest = false).ask)
+        assertTrue(ActionRisk.decide(local, Risk.SEND, ActionScope.ONE, exactRequest = exact, outsideText = true).ask)
     }
 }

@@ -42,16 +42,24 @@ class RequestTracker(private val maxActions: Int = MAX_ACTIONS) {
         interrupted = false
         completedAt = 0L
         if (!turnOpen) {
-            text = chunk
+            text = ""
             turnOpen = true
             actions = 0
-        } else {
-            append(chunk)
         }
+        append(chunk)
     }
 
     fun append(chunk: String) {
-        text = (text + chunk).takeLast(400)
+        if (chunk.isEmpty()) return
+        // Speech transcription splits one utterance into chunks. Join them on a word
+        // boundary (a chunk split can land mid-word) and strip the addressing phrase
+        // from the whole request, so request-anchored parsers always see the task.
+        val joined = if (text.isNotEmpty() && !text.endsWith(' ') && !chunk.startsWith(' ')) {
+            "$text $chunk"
+        } else {
+            text + chunk
+        }
+        text = PolicyRules.stripAddressing(joined).takeLast(400)
     }
 
     fun complete(now: Long = 0L) {
@@ -122,6 +130,34 @@ object PolicyRules {
         value.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
 
     fun isQuickTile(name: String): Boolean = normalize(name) in QUICK_TILES
+
+    // A spoken request may begin by addressing the assistant. It is stripped only when a
+    // task verb follows, so "glide install telegram" becomes "install telegram" while a
+    // sentence using "glide" as its own verb ("glide through my photos") is untouched.
+    private val addressing = Regex(
+        """^\s*(?:(?:hey|hi|ok|okay|please|just|can you|could you|would you)\s+)*""" +
+            """(?:glidewish|glide)\b[,:;.!]?\s+(?:(?:please|just|now)\s+)?""" +
+            """(?=(?:can you\s+|could you\s+|would you\s+)?""" +
+            """(?:open|launch|start|install|download|search|find|look|send|text|message|dm|reply|type|write|""" +
+            """delete|remove|erase|clear|play|pause|set|turn|toggle|enable|disable|go|call|dial|show|check|read|""" +
+            """close|swipe|scroll|tap|take|give|make|create|add|mark|move|share|post|buy|order|pay)\b)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val onlyAddressing = Regex(
+        """^\s*(?:(?:hey|hi|ok|okay|please|just|can you|could you|would you)\s+)*""" +
+            """(?:glidewish|glide)\b[,:;.!]?\s*$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** True when a partial transcript contains only the wake/addressing phrase. */
+    fun isOnlyAddressing(text: String): Boolean = onlyAddressing.matches(text.trim())
+
+    /** Removes a leading phrase addressing the assistant before the actual task. */
+    fun stripAddressing(text: String): String {
+        val trimmed = text.trim()
+        return addressing.replaceFirst(trimmed, "").trim().ifBlank { trimmed }
+    }
 
     fun normalizeLabel(label: String): String =
         label.lowercase(Locale.ROOT)

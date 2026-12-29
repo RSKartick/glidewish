@@ -145,6 +145,27 @@ internal object ActionRisk {
             (state.isBlank() || containsWords(request, state) ||
                 (state.equals("ON", true) && containsWords(request, "enable")) ||
                 (state.equals("OFF", true) && containsWords(request, "disable")))
+
+    private val dictationIntent = Regex(
+        """^\s*(?:(?:hey|hi|ok|okay|please|just|now|can you|could you|would you)\s+)*""" +
+            """(?:type|enter|write|fill|draft|dictate|compose|send|text|message|dm|reply|post|share|""" +
+            """create|make|add|search|find|look up|save)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * The whole typed text appears verbatim (word-bounded, case-insensitive) in a request
+     * that starts with a write/draft/send instruction, and the request is not negated.
+     * A read-only request or screen/app text can never authorize input; the user's own
+     * spoken instruction must carry both the intent and the exact payload.
+     */
+    fun spokenText(request: String, typed: String): Boolean {
+        val body = typed.trim()
+        if (body.isEmpty() || negation.containsMatchIn(request) || !dictationIntent.containsMatchIn(request))
+            return false
+        return Regex("(?i)(?<![\\p{L}\\p{N}])" + Regex.escape(body) + "(?![\\p{L}\\p{N}])")
+            .containsMatchIn(request)
+    }
 }
 
 internal data class ApprovedEffect(

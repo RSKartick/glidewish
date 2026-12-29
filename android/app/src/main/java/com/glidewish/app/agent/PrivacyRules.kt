@@ -9,7 +9,11 @@ internal object PrivacyRules {
         "chase", "zerodha", "aegis", "protonpass", "proton.android.pass", "proton.pass",
         "digilocker", "maadhaar", "aadhaar", "uidai"
     )
-    private val secrets = Regex("""(?i)\b(passwords?|passwd|passcode|otp|totp|one[- ]?time(?: password| code| pin)?|verification code|verify your identity|verification required|two.factor authentication|one.time passcode|authentication required|enter code|confirm pin|enter your code|secure login|security code|authentication code|login code|cvv|cvc|card number|seed phrase|recovery phrase|private key|social security|ssn|bank account|account number|online banking|netbanking|mobile banking|upi pin|enter (?:your )?pin|unlock pin|mpin|2fa|temporary password|api key|secret key|access token|aadhaar|aadhar|pan card|permanent account number|bank balance|account balance|available balance|card details)\b|\bcode\D{0,15}\d{3,}|\b\d{4,8}\b.{0,30}\bcode\b""")
+    // Hindi credential phrases. A bare "पिन" is deliberately absent because postal terms
+    // such as "पिन कोड" and "पिनकोड" must stay visible; compound forms and the common
+    // English/Hindi mix "UPI पिन" are explicit instead.
+    private const val hindiCredentials = """पास\s*वर्ड|पास\s*कोड|एम\s*पिन|(?:यूपीआई|एटीएम|बैंक|कार्ड|सुरक्षा|लेनदेन|लॉगिन|साइन\s*इन)\s*पिन|वाई\s*फाई\s*पिन|UPI\s*पिन|पिन\s+दर्ज\s+करें|सीवीवी|सीवीसी|कार्ड\s*नंबर|कार्ड\s*संख्या|कार्ड\s*विवरण|बैंक\s*खाता|खाता\s*संख्या|ओटीपी|सत्यापन\s*कोड|लॉगिन\s*कोड|साइन\s*इन\s*कोड|सुरक्षा\s*कोड"""
+    private val secrets = Regex("""(?i)\b(passwords?|passwd|passcode|otp|totp|one[- ]?time(?: password| code| pin)?|verification code|verify your identity|verification required|two.factor authentication|one.time passcode|authentication required|enter code|confirm pin|enter your code|secure login|security code|authentication code|login code|cvv|cvc|card number|seed phrase|recovery phrase|private key|social security|ssn|bank account|account number|online banking|netbanking|mobile banking|upi pin|enter (?:your )?pin|unlock pin|mpin|2fa|temporary password|api key|secret key|access token|aadhaar|aadhar|pan card|permanent account number|bank balance|account balance|available balance|card details)\b|$hindiCredentials|\bcode\D{0,15}\d{3,}|\b\d{4,8}\b.{0,30}\bcode\b""")
     private val browsing = Regex("""(?i)\b(incognito|private browsing|private tab|private mode|inprivate)\b""")
     private val messages = Regex("""(?i)\b(messages?|messaging|sms|mms|rcs|inbox|reply|mark as read|chats?|whatsapp|messenger|telegram|instagram|signal|snapchat|discord|gmail|outlook|mail|slack|teams|wechat|viber|dm|bank|banking)\b|\b\d(?:[ -]?\d){3,7}\b""")
     private val standalone = Regex("""\d{4,8}""")
@@ -23,7 +27,7 @@ internal object PrivacyRules {
     // "password" or a five-digit number in an ordinary article, chat message or order
     // must never turn an app into a "private screen".
     private val screenSecret = Regex(
-        """(?i)\b(otp|totp|one[- ]?time (?:password|code|pin|passcode)|verification code|verify your identity|verification required|identity verification|two.factor authentication|2fa|mfa|authentication required|authentication code|security code|login code|sign[- ]?in code|confirmation code|passcode|confirm (?:your )?pin|enter (?:your )?pin|unlock pin|upi pin|mpin|cvv|cvc|card number|card details|seed phrase|recovery phrase|private key|social security|ssn|bank account|account number|online banking|netbanking|mobile banking|enter (?:your )?password|password required|current password|confirm password|temporary password|api key|secret key|access token)\b|ओटीपी|ओ टी पी|सत्यापन कोड|लॉगिन कोड|साइन इन कोड|सुरक्षा कोड|वन टाइम पासवर्ड"""
+        """(?i)\b(otp|totp|one[- ]?time (?:password|code|pin|passcode)|verification code|verify your identity|verification required|identity verification|two.factor authentication|2fa|mfa|authentication required|authentication code|security code|login code|sign[- ]?in code|confirmation code|passcode|confirm (?:your )?pin|enter (?:your )?pin|unlock pin|upi pin|mpin|cvv|cvc|card number|card details|seed phrase|recovery phrase|private key|social security|ssn|bank account|account number|online banking|netbanking|mobile banking|enter (?:your )?password|password required|current password|confirm password|temporary password|api key|secret key|access token)\b|ओटीपी|ओ टी पी|सत्यापन कोड|लॉगिन कोड|साइन इन कोड|सुरक्षा कोड|वन टाइम पासवर्ड|$hindiCredentials"""
     )
 
     // Contexts where "code" + digits is an address, order, coupon or error, not an OTP.
@@ -50,9 +54,9 @@ internal object PrivacyRules {
     private val apiKey = Regex("""\b(?:AIza[0-9A-Za-z_-]{16,}|ghp_[0-9A-Za-z]{16,}|sk-[0-9A-Za-z_-]{16,})\b""")
     private val cardCandidate = Regex("""(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)""")
 
-    private val fieldAuth = Regex("""(?i)\b(password|passwd|passcode|pin|otp|totp|mpin|verification|verify|one[- ]?time|2fa|mfa|cvv|cvc|card number|card details|security code|authentication code|login code|sign[- ]?in code|api key|secret key|access token|aadhaar|aadhar|account number|temporary password)\b""")
-    private val fieldBenign = Regex("""(?i)\b(postal|zip|pin ?code|area|country|promo|coupon|gift|invite|invitation|referral|offer|discount|search|filter|username|user name|email|phone|mobile)\b""")
-    private val fieldStrong = Regex("""(?i)\b(password|passwd|passcode|otp|totp|mpin|cvv|cvc|upi pin|one[- ]?time|verification|verify|security code|authentication|api key|secret key|access token|aadhaar|aadhar|account number|card number|temporary password)\b""")
+    private val fieldAuth = Regex("""(?i)\b(password|passwd|passcode|pin|otp|totp|mpin|verification|verify|one[- ]?time|2fa|mfa|cvv|cvc|card number|card details|security code|authentication code|login code|sign[- ]?in code|api key|secret key|access token|aadhaar|aadhar|account number|temporary password)\b|$hindiCredentials""")
+    private val fieldBenign = Regex("""(?i)\b(postal|zip|pin ?code|area|country|promo|coupon|gift|invite|invitation|referral|offer|discount|search|filter|username|user name|email|phone|mobile)\b|पिन\s*कोड|पिनकोड|पोस्टल\s*कोड""")
+    private val fieldStrong = Regex("""(?i)\b(password|passwd|passcode|otp|totp|mpin|cvv|cvc|upi pin|one[- ]?time|verification|verify|security code|authentication|api key|secret key|access token|aadhaar|aadhar|account number|card number|temporary password)\b|$hindiCredentials""")
 
     private val browserApps = listOf(
         "chrome", "brave", "firefox", "mozilla", "msedge", "edge", "opera", "opr",
@@ -155,7 +159,7 @@ internal object PrivacyRules {
         containsCard(text) || containsAadhaar(text) || containsPan(text) || containsApiKey(text) ||
         otpContext.containsMatchIn(text) ||
         (secrets.containsMatchIn(text) && (text.any { it.isDigit() } ||
-            Regex("""(?i)(?:password|passcode|pin)\s*(?:is\s+|[:=])""").containsMatchIn(text)))
+            Regex("""(?i)(?:password|passcode|pin)\s*(?:is\s+|[:=])|(?:$hindiCredentials)\s*(?:है|[:=])""").containsMatchIn(text)))
     fun secretInput(text: String) = code.matches(text.trim()) || secrets.containsMatchIn(text) ||
         containsCard(text) || containsAadhaar(text) || containsPan(text) || containsApiKey(text) ||
         otpContext.containsMatchIn(text)

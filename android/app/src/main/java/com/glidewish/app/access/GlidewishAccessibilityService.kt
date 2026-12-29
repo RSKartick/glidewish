@@ -392,24 +392,15 @@ class GlidewishAccessibilityService : AccessibilityService() {
             MarkKind.ARROW -> {
                 // Default to a visible approach from outside the control so the arrowhead
                 // does not hide under the target's own bounds.
-                val approach = sequenceOf(
-                    bounds.centerX to bounds.top - pad,
-                    bounds.left - pad to bounds.centerY,
-                    bounds.right + pad to bounds.centerY,
-                    bounds.centerX to bounds.bottom + pad,
-                ).firstOrNull { (x, y) -> visibleAt(x, y) }
-                val start = origin ?: approach?.let { (x, y) -> at(x, y) }
+                val approach = MarkGeometry.arrowApproach(bounds, screen, pad, ::visibleAt)
+                val start = origin ?: approach?.let { at(it.x, it.y) }
                     ?: at(bounds.centerX, bounds.top)
                 annotate(kind, start, center, note)
             }
             MarkKind.NOTE -> {
                 val noteGap = (36 * density).toInt().coerceAtLeast(12)
-                val anchor = sequenceOf(
-                    bounds.left to bounds.top - noteGap,
-                    bounds.left to bounds.bottom + noteGap / 4,
-                    bounds.left to bounds.top,
-                ).firstOrNull { (x, y) -> visibleAt(x, y) }
-                val start = origin ?: anchor?.let { (x, y) -> at(x, y) } ?: left
+                val anchor = MarkGeometry.noteAnchor(bounds, screen, noteGap, ::visibleAt)
+                val start = origin ?: anchor?.let { at(it.x, it.y) } ?: left
                 annotate(kind, start, start, note)
             }
         }
@@ -1570,44 +1561,10 @@ class GlidewishAccessibilityService : AccessibilityService() {
         else ActionResult(false, "Toggle state unconfirmed. Do not tap again.", 0L, point, uncertain = true)
     }
 
-    private fun toggleQueryAliases(name: String): Set<String> {
-        val q = normalize(name)
-        val aliases = linkedSetOf(q)
-        when (q) {
-            "wifi", "wi", "internet", "wlan", "wifiinternet" ->
-                aliases += listOf("wifi", "internet", "wlan")
-            "torch" -> aliases += "flashlight"
-            "flashlight" -> aliases += "torch"
-            "dnd", "donotdisturb", "donotdisturbmode" ->
-                aliases += listOf("dnd", "donotdisturb")
-            "airplane", "airplanemode", "flightmode" ->
-                aliases += listOf("airplane", "airplanemode", "flightmode")
-            "autorotate", "autoorientation", "rotate" ->
-                aliases += listOf("autorotate", "autoorientation")
-            "mobiledata", "cellular", "celldata", "data" ->
-                aliases += listOf("mobiledata", "cellular")
-            "hotspot", "wifihotspot", "personaphotspot", "tethering" ->
-                aliases += listOf("hotspot", "tethering")
-            "bluetooth" -> aliases += "bluetooth"
-        }
-        aliases.remove("")
-        return aliases
-    }
+    private fun toggleQueryAliases(name: String): Set<String> = ToggleNames.aliases(name)
 
-    private fun toggleLabelScore(label: String, aliases: Set<String>): Int {
-        if (label.isEmpty()) return 0
-        var best = 0
-        for (alias in aliases) {
-            val score = when {
-                label == alias -> 1000
-                alias.length >= 4 && label.startsWith(alias) -> 800
-                alias.length >= 5 && label.contains(alias) -> 600
-                else -> 0
-            }
-            if (score > best) best = score
-        }
-        return best
-    }
+    private fun toggleLabelScore(label: String, aliases: Set<String>): Int =
+        ToggleNames.labelScore(label, aliases)
 
     private fun findToggleCandidate(aliases: Set<String>): ToggleCandidate? {
         val roots = allWindowRoots().map { it.second }.ifEmpty { listOfNotNull(topAppRoot()) }

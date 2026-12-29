@@ -215,6 +215,25 @@ class VoiceAgentService : Service(), LiveListener {
     @Volatile private var pendingReview: PendingReview<ToolCall>? = null
     private val reviewing get() = pendingReview != null
     private var askReview: ((String, PendingReview<ToolCall>) -> Unit)? = null
+    // An on-screen answer can arrive while the spoken approval question is still streaming.
+    // Ignore that stale question turn until it completes, and hold any post-action status text
+    // until the server has finished the old turn.
+    private data class DeferredApprovalStatus(val status: String, val verified: Boolean)
+    @Volatile private var staleApprovalTurn: PendingReview<ToolCall>? = null
+    private var deferredApprovalStatus: DeferredApprovalStatus? = null
+    private val approvalTurnTimeout = Runnable {
+        if (staleApprovalTurn == null) {
+            flushDeferredApprovalStatus()
+        } else if (acting || pendingReview != null) {
+            // Never drop suppression while the approved action or its review is still running.
+            scheduleStaleApprovalDrain()
+        } else {
+            // The server went quiet without closing the old question turn. Stop waiting so
+            // the deferred action status (and future turns) are not held hostage.
+            staleApprovalTurn = null
+            flushDeferredApprovalStatus()
+        }
+    }
     @Volatile
     private var placeholderJpeg: ByteArray? = null
 
@@ -582,6 +601,45 @@ class VoiceAgentService : Service(), LiveListener {
         }
     }
 
+    private fun scheduleStaleApprovalDrain() {
+        mainHandler.removeCallbacks(approvalTurnTimeout)
+        mainHandler.postDelayed(approvalTurnTimeout, APPROVAL_TURN_DRAIN_MS)
+    }
+
+    private fun noteStaleApprovalActivity() {
+        if (staleApprovalTurn != null) scheduleStaleApprovalDrain()
+    }
+
+    private fun sendApprovedActionStatus(status: String, verified: Boolean) {
+        if (staleApprovalTurn != null) {
+            deferredApprovalStatus = DeferredApprovalStatus(status, verified)
+            scheduleStaleApprovalDrain()
+            return
+        }
+        deliverApprovedActionStatus(DeferredApprovalStatus(status, verified))
+    }
+
+    private fun flushDeferredApprovalStatus() {
+        mainHandler.removeCallbacks(approvalTurnTimeout)
+        val pending = deferredApprovalStatus ?: return
+        deferredApprovalStatus = null
+        deliverApprovedActionStatus(pending)
+    }
+
+    private fun clearStaleApprovalTurn(dropStatus: Boolean = true) {
+        mainHandler.removeCallbacks(approvalTurnTimeout)
+        staleApprovalTurn = null
+        if (dropStatus) deferredApprovalStatus = null
+    }
+
+    private fun deliverApprovedActionStatus(pending: DeferredApprovalStatus) {
+        if (client?.sendText(pending.status) != true) {
+            requests.interrupt()
+            showCaption(if (pending.verified) "Action verified." else "Action attempted. Check the result.")
+            scheduleCaptionHide()
+        }
+    }
+
     private fun currentReplyText(): String = synchronized(captionLock) {
         captionBuffer.toString().trim()
     }
@@ -635,6 +693,12 @@ class VoiceAgentService : Service(), LiveListener {
 
     override fun onAudio(pcm: ByteArray) {
         if (!input.acceptsTools || voiceStopped) return
+        if (staleApprovalTurn != null) {
+            // A long spoken approval question keeps streaming after the panel answer.
+            // Each chunk proves that old turn is still active, so extend the drain window.
+            noteStaleApprovalActivity()
+            return
+        }
         pendingReview?.let {
             if (it.asking) {
                 it.played = true
@@ -680,7 +744,7 @@ class VoiceAgentService : Service(), LiveListener {
         if (!input.voice || stopping || voiceStopped || reviewing || acting || earlyLaunched) return
         val acc = GlidewishAccessibilityService.instance ?: return
         val catalog = earlyApps ?: acc.earlyLaunchApps().also { earlyApps = it }
-        val candidate = EarlyLaunch.match(text, catalog)?.takeUnless {
+        val candidate = EarlyLaunch.match(PolicyRules.stripAddressing(text), catalog)?.takeUnless {
             it.packageName == packageName || PrivacyRules.protectedApp(it.packageName, AppSettings.blockedApps(this)) ||
                 PrivacyRules.protectedApp(it.label, AppSettings.blockedApps(this))
         }
@@ -722,6 +786,8 @@ class VoiceAgentService : Service(), LiveListener {
             if (input.voice) it.transcribe(text, SystemClock.elapsedRealtime())
             return
         }
+        // A new user utterance supersedes any old spoken question turn we were draining.
+        if (staleApprovalTurn != null) clearStaleApprovalTurn()
         if (!turnAwaitingReply && !acting) voiceStopped = false
         GlidewishAccessibilityService.instance?.clearMarks()
         var controlOnly = false
@@ -750,16 +816,16 @@ class VoiceAgentService : Service(), LiveListener {
             approvals = ActionApproval()
             outsideText = latestScreenOutsideText
             calculatorShortcutTried = false
-            currentUserRequest = text
             turnAwaitingReply = true
             resetTurnSpeechState()
-        } else {
-            currentUserRequest = (currentUserRequest + text).takeLast(400)
         }
         val nowText = SystemClock.elapsedRealtime()
         // A "stop/cancel" control phrase cancels the active request; it must not become a
         // new tool-authorizing request.
         if (controlOnly) requests.interrupt() else requests.onUserText(text, nowText)
+        // Keep the raw request string identical to the policy tracker: same chunk joining,
+        // wake-word stripping and truncation, so dispatch-time equality checks cannot drift.
+        currentUserRequest = if (controlOnly) text else requests.text
         lastActivityAt = nowText
         // A new user utterance starts; clear any lingering reply caption.
         val shouldHide = synchronized(captionLock) {
@@ -778,6 +844,10 @@ class VoiceAgentService : Service(), LiveListener {
     override fun onModelText(text: String) {
         if (!input.acceptsTools || voiceStopped) return
         lastActivityAt = SystemClock.elapsedRealtime()
+        if (staleApprovalTurn != null) {
+            noteStaleApprovalActivity()
+            return
+        }
         // The model may say "sent" before the local action has even resumed.
         if (pendingReview?.asking == false) return
         pendingReview?.spoken?.append(text)
@@ -807,9 +877,15 @@ class VoiceAgentService : Service(), LiveListener {
         earlyLaunched = false
         if (!input.acceptsTools) return
         pendingReview?.let {
+            it.markTurnDone()
+            if (staleApprovalTurn === it) staleApprovalTurn = null
             if (it.localOnly) return
             synchronized(captionLock) { speaking = false }
             scheduleCaptionHide()
+            if (it.questionDismissed) {
+                flushDeferredApprovalStatus()
+                return
+            }
             if (it.asking) {
                 if (it.endQuestion()) updateMic()
                 else {
@@ -819,6 +895,14 @@ class VoiceAgentService : Service(), LiveListener {
             } else if (!it.resolution.isCompleted && !it.finishReplyTurn()) {
                 if (!it.localAvailable) it.resolution.complete(null)
             }
+            return
+        }
+        staleApprovalTurn?.let {
+            it.markTurnDone()
+            staleApprovalTurn = null
+            synchronized(captionLock) { speaking = false }
+            scheduleCaptionHide()
+            flushDeferredApprovalStatus()
             return
         }
         // Decide with the complete reply text (also flushes buffered audio for answers).
@@ -846,6 +930,7 @@ class VoiceAgentService : Service(), LiveListener {
     override fun onInterrupted() {
         cancelEarlyLaunch()
         earlyLaunched = false
+        clearStaleApprovalTurn()
         GlidewishAccessibilityService.instance?.clearPointer()
         selection = null
         attachment = null
@@ -870,6 +955,7 @@ class VoiceAgentService : Service(), LiveListener {
     }
 
     private fun cancelCurrentRequest() {
+        GlidewishAccessibilityService.instance?.clearMarks()
         val unanswered = batches.filterKeys { it.isActive }.values.flatten()
         approvals.clearChain()
         onInterrupted()
@@ -941,7 +1027,23 @@ class VoiceAgentService : Service(), LiveListener {
         }
         // The original coroutine owns the tool mutex until consent and target revalidation finish.
         val pending = pendingReview
+        val stale = staleApprovalTurn
         if (pending != null || calls.any { it.name == "resolve_approval" }) {
+            val alreadyAnswered = (pending ?: stale)?.takeIf {
+                it.answered && it.questionDismissed
+            }
+            if (alreadyAnswered != null) {
+                // A late resolve_approval from the stale spoken-question turn must not re-ask
+                // or cancel the answer the user already gave on the phone.
+                client?.sendToolResponses(calls.map {
+                    it to JSONObject().put("ok", alreadyAnswered.confirmed)
+                        .put("already_handled", true)
+                        .put("result", if (alreadyAnswered.confirmed)
+                            "The user already approved on the phone. Do not ask again; wait for the device status."
+                        else "The phone already answered this approval. Do not ask again or repeat the action.")
+                })
+                return
+            }
             // Some Live turns repeat tap_text Send instead of using resolve_approval.
             // Treat only that exact single call as a continuation, never dispatch a second tap.
             val answer = calls.singleOrNull()?.takeIf {
@@ -952,7 +1054,10 @@ class VoiceAgentService : Service(), LiveListener {
                 pending.resolution.complete(null)
             client?.sendToolResponses(calls.map { it to JSONObject().put("ok", false)
                 .put("result", if (pending?.localAvailable == true)
-                    "Approval is still pending on the phone. Wait for the user." else "No valid voice confirmation. Wait for the user.") })
+                    "Approval is still pending on the phone. Wait for the user."
+                else if (pending == null)
+                    "No voice approval is pending. If the device status says the approved action ran, continue without repeating or asking again."
+                else "No valid voice confirmation. Wait for the user.") })
             return
         }
         if (acting && calls.any { it.name in ActionRisk.tools }) {
@@ -1182,12 +1287,11 @@ class VoiceAgentService : Service(), LiveListener {
                     // Gemini has already received the initial pending response. A tap in the
                     // approval panel or a spoken yes without a function call has no response ID.
                     val status = if (result.verified) "ACTION_VERIFIED" else "ACTION_DISPATCHED"
-                    if (client?.sendText("Glidewish device status: $status. The original approved action ran once. " +
-                            "Observe the current screen and continue only the same user request. Do not repeat the action.") != true) {
-                        requests.interrupt()
-                        showCaption(if (result.verified) "Action verified." else "Action attempted. Check the result.")
-                        scheduleCaptionHide()
-                    }
+                    sendApprovedActionStatus(
+                        "Glidewish device status: $status. The original approved action ran once. " +
+                            "Observe the current screen and continue only the same user request. Do not repeat the action.",
+                        result.verified,
+                    )
                 } else {
                     turnAwaitingReply = false
                     requests.interrupt()
@@ -1812,8 +1916,9 @@ class VoiceAgentService : Service(), LiveListener {
             SystemClock.elapsedRealtime()) != null
         "draw_on_canvas" -> DRAW_REQUEST.containsMatchIn(request) && !DRAW_NEGATION.containsMatchIn(request)
         "clear_text" -> target.labels.any { ActionRisk.exactChange(request, it) }
-        "type_text" -> target.labels.any { ActionRisk.exactChange(request, it) } &&
-            call.args.optString("text").let { it.isNotBlank() && request.contains(it) }
+        "type_text" -> ActionRisk.spokenText(request, call.args.optString("text")) ||
+            (target.labels.any { ActionRisk.exactChange(request, it) } &&
+                call.args.optString("text").let { it.isNotBlank() && request.contains(it) })
         else -> resolved?.clickable?.takeIf { it.isCheckable }?.let { node ->
             ActionRisk.exactChange(request, resolved.matchedLabel, if (node.checkedOnDevice()) "off" else "on")
         } == true
@@ -2102,13 +2207,28 @@ class VoiceAgentService : Service(), LiveListener {
             // transcription chunk arrives; give the transcript a short chance to land.
             for (i in 0 until 12) {
                 if (stopping || voiceStopped) break
-                if (requests.isActive(SystemClock.elapsedRealtime()) && requests.text.isNotBlank()) break
+                if (requests.isActive(SystemClock.elapsedRealtime()) && requests.text.isNotBlank() &&
+                    !PolicyRules.isOnlyAddressing(requests.text)) break
                 delay(60L)
             }
             if (stopping || voiceStopped) return ActionResult(false, "Cancelled. No action taken.", 0L)
-            if (!requests.isActive(SystemClock.elapsedRealtime()) || requests.text.isBlank()) {
+            if (!requests.isActive(SystemClock.elapsedRealtime()) || requests.text.isBlank() ||
+                PolicyRules.isOnlyAddressing(requests.text)) {
                 logReason("NO_USER_REQUEST")
                 return ActionResult(false, "Blocked: there is no active user request. Wait for the user's instruction.", 0L)
+            }
+            // The turn is still open, so more transcript chunks can still land. Gating on
+            // a request prefix ("glide" instead of "glide install telegram") produced
+            // approval prompts the user had already answered in advance. Wait for the
+            // request text to stop changing, or for the turn to close, before gating.
+            if (turnAwaitingReply) {
+                var stable = requests.text
+                for (i in 0 until 10) {
+                    delay(100L)
+                    if (stopping || voiceStopped || !requests.isActive(SystemClock.elapsedRealtime())) break
+                    if (requests.text == stable) break
+                    stable = requests.text
+                }
             }
         }
         val history = gestures
@@ -2120,7 +2240,7 @@ class VoiceAgentService : Service(), LiveListener {
         }
         val activeNow = SystemClock.elapsedRealtime()
         if (requests.isActive(activeNow)) requests.touch(activeNow)
-        val policyRequest = requests.text.ifBlank { currentUserRequest }
+        val policyRequest = requests.text.ifBlank { PolicyRules.stripAddressing(currentUserRequest) }
         val proposed = if (call.name == "close_recent_task") {
             acc.recentAppName(call.args.optString("app").trim())
         } else null
@@ -2387,14 +2507,22 @@ class VoiceAgentService : Service(), LiveListener {
             }
             verifiedStoreSearch = gateCheck.isStoreSearch(controls, policyRequest, stage != null)
             val risk = PlayStoreSearch.editorRisk(gateCall, requireNotNull(declared), verifiedStoreSearch)
+            // Typing into a verified chat composer only edits a local draft; nothing leaves
+            // the device until the separate Send tap or Enter press, which keep their own
+            // SEND gate. Other editors (address bars, search fields, unknown live fields)
+            // preserve the declaration and its approval requirement.
+            val draftComposer = call.name == "type_text" && gateCheck.editor != null &&
+                !gateTarget.isAddressBar && !gateTarget.isSearchField &&
+                acc.chatScreen()?.hasChatComposer == true
+            val localRisk = if (draftComposer && risk.risk == Risk.SEND) risk.copy(risk = Risk.CHANGE) else risk
             val genericButton = ActionRisk.genericConfirmation(controls)
             val prior = approvals.expectedInDialog(targetApp, stage)
             val floor = maxOf(intrinsic, controlFloor, if (genericButton) prior?.risk ?: Risk.NONE else Risk.NONE)
-            val declaredScope = if (genericButton && prior != null) maxOf(risk.scope, prior.scope) else risk.scope
-            val scope = if (maxOf(risk.risk, floor) == Risk.DELETE) ActionRisk.scope(declaredScope, labels, call.name) else declaredScope
+            val declaredScope = if (genericButton && prior != null) maxOf(localRisk.scope, prior.scope) else localRisk.scope
+            val scope = if (maxOf(localRisk.risk, floor) == Risk.DELETE) ActionRisk.scope(declaredScope, labels, call.name) else declaredScope
             val unknown = call.name in CONTROL_INPUT_TOOLS &&
                 ActionRisk.needsControlReview(targetApp, labels, controlFloor, verifiedStoreSearch)
-            val exact = when (maxOf(risk.risk, floor)) {
+            val exact = when (maxOf(localRisk.risk, floor)) {
                 Risk.SEND -> ActionRisk.exactSend(policyRequest, pendingSend?.header, pendingSend?.draft)
                 Risk.DELETE -> {
                     val selected = selection
@@ -2409,15 +2537,15 @@ class VoiceAgentService : Service(), LiveListener {
                 else -> false
             }
             val outside = outsideText || acc.privacy().outsideText
-            val decision = ActionRisk.decide(risk, floor, scope, unknown, outside, exact)
-            if (floor > risk.risk) logReason("RISK_FLOOR_RAISED")
+            val decision = ActionRisk.decide(localRisk, floor, scope, unknown, outside, exact)
+            if (floor > localRisk.risk) logReason("RISK_FLOOR_RAISED")
             val targetEvidence = when (decision.risk) {
                 Risk.DELETE -> selection?.bubble?.text ?: ActionRisk.namedDeleteTarget(controls)
                 Risk.SEND -> pendingSend?.let { "${it.header}/${it.draft}" }
                 Risk.MONEY -> ActionRisk.paymentAmount(controls)
                 else -> null
             }
-            val effect = ApprovedEffect(targetApp, risk.effect, decision.risk, decision.scope, targetEvidence)
+            val effect = ApprovedEffect(targetApp, localRisk.effect, decision.risk, decision.scope, targetEvidence)
             val eligible = gateResolved?.clickable != null &&
                 (genericButton || (controlFloor != Risk.NONE && controlFloor == decision.risk))
             val control = gateResolved?.let(acc::actionControlKey) ?: gateTarget.key.ifBlank { call.name }
@@ -2926,6 +3054,18 @@ class VoiceAgentService : Service(), LiveListener {
             val answer = response.call
             pending.answered = true
             if (answer != null) kotlin.coroutines.coroutineContext[Job]?.let { batches[it] = listOf(answer) }
+            val answeredByVoice = response.local == null
+            if (!answeredByVoice) {
+                // The user tapped Approve/Deny while the voice question was still streaming
+                // or playing. Stop the local playback and swallow the rest of that stale
+                // question turn so it cannot demand a second confirmation after acting.
+                pending.dismissQuestion()
+                if (useVoice && !pending.turnDone) {
+                    staleApprovalTurn = pending
+                    scheduleStaleApprovalDrain()
+                }
+                player?.interrupt()
+            }
             updateMic()
             // A negative resolve_approval is a veto. A conversational turn or a repeated
             // Send request still needs an independent affirmative microphone transcript.
@@ -2934,7 +3074,6 @@ class VoiceAgentService : Service(), LiveListener {
                 logReason("APPROVAL_DECLINED")
                 return ReviewResult.CANCELLED
             }
-            val answeredByVoice = response.local == null
             // Input transcription can trail the model's tool call. Never trust the model alone.
             if (answeredByVoice) {
                 withTimeoutOrNull(900L) {
@@ -3091,6 +3230,7 @@ class VoiceAgentService : Service(), LiveListener {
         GlidewishAccessibilityService.instance?.invalidateControls()
         approvals.clearChain()
         pendingReview = null
+        clearStaleApprovalTurn()
         privateScreenActive = false
     }
 
@@ -3215,6 +3355,7 @@ class VoiceAgentService : Service(), LiveListener {
         private const val SPEECH_DECISION_MAX_CHARS = 120
         private const val MIC_TURN_GRACE_MS = 120L
         private const val MIC_INTERRUPT_GRACE_MS = 250L
+        private const val APPROVAL_TURN_DRAIN_MS = 4000L
         private const val MAX_SCROLL_A11Y_STEPS = 12
         private const val MAX_SCROLL_GESTURE_STEPS = 10
         private const val BATCH_SKIPPED_NOTE =

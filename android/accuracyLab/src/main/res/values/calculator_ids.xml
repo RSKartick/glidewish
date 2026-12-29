@@ -1,0 +1,25 @@
+<resources>
+    <item type="id" name="formula" />
+    <item type="id" name="result" />
+    <item type="id" name="clr" />
+    <item type="id" name="backspace" />
+    <item type="id" name="op_open" />
+    <item type="id" name="op_close" />
+    <item type="id" name="op_add" />
+    <item type="id" name="op_sub" />
+    <item type="id" name="op_mul" />
+    <item type="id" name="op_div" />
+    <item type="id" name="op_decimal" />
+    <item type="id" name="op_percent" />
+    <item type="id" name="eq" />
+    <item type="id" name="digit_0" />
+    <item type="id" name="digit_1" />
+    <item type="id" name="digit_2" />
+    <item type="id" name="digit_3" />
+    <item type="id" name="digit_4" />
+    <item type="id" name="digit_5" />
+    <item type="id" name="digit_6" />
+    <item type="id" name="digit_7" />
+    <item type="id" name="digit_8" />
+    <item type="id" name="digit_9" />
+</resources>

@@ -73,9 +73,14 @@ internal object PlayStoreSearch {
         if (!isStore(target.packageName) || target.key.isBlank() || target.ambiguous || target.partialRisky) return false
         val namedApp = parse(request)?.let(::namedApp) ?: return false
         val verifiedEditor = target.isSearchField && !target.isAddressBar && editorText != null
+        // Search preparation for the app the user named: tapping the search box, typing
+        // the exact name, submitting it, and opening the named app's own result card.
+        // Anything else (especially Install), and any Store dialog, keeps its normal gate.
+        val namedCardTap = !inDialog && ActionRisk.floor(controls) == Risk.NONE &&
+            controls.none(RiskyActions::isRisky) && controls.any { matchesApp(it, namedApp) }
         return when (call.name) {
-            "tap", "tap_text" -> !inDialog && searchControl(controls) &&
-                (editorText.isNullOrBlank() || matchesApp(editorText, namedApp))
+            "tap", "tap_text" -> (!inDialog && searchControl(controls) &&
+                (editorText.isNullOrBlank() || matchesApp(editorText, namedApp))) || namedCardTap
             "type_text" -> verifiedEditor && matchesApp(call.text, namedApp)
             "press_key" -> call.isEnter && verifiedEditor && matchesApp(editorText.orEmpty(), namedApp)
             else -> false

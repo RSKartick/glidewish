@@ -21,6 +21,10 @@ internal class PendingReview<T>(
         private set
     private var questionEnded = false
     val asking get() = !questionEnded
+    @Volatile var questionDismissed = false
+        private set
+    @Volatile var turnDone = false
+        private set
     @Volatile var listening = false
         private set
     @Volatile var audioSent = false
@@ -40,7 +44,7 @@ internal class PendingReview<T>(
     }
 
     fun transcribe(text: String, now: Long) {
-        if (!audioSent || !questionEnded || text.isEmpty()) return
+        if (questionDismissed || !audioSent || !questionEnded || text.isEmpty()) return
         lastTextAt = now
         if (reply.length < 128) reply.append(text.take(128))
     }
@@ -51,7 +55,25 @@ internal class PendingReview<T>(
 
     fun enableLocalChoice() { localAvailable = true }
 
-    fun chooseLocally(approved: Boolean) = (localOnly || localAvailable) && resolution.complete(Response(null, local = approved))
+    fun chooseLocally(approved: Boolean): Boolean {
+        if ((!localOnly && !localAvailable) || resolution.isCompleted) return false
+        // Mark the panel answer before complete(), because the awaiting main-thread review can
+        // resume inline and must already see the question as answered and dismissed.
+        answered = true
+        dismissQuestion()
+        return resolution.complete(Response(null, local = approved))
+    }
+
+    /**
+     * The on-screen panel already answered. Drop any remaining spoken question and
+     * ignore late question audio/transcript chunks for this same review.
+     */
+    fun dismissQuestion() {
+        questionDismissed = true
+        questionEnded = true
+    }
+
+    fun markTurnDone() { turnDone = true }
 
     private fun finish(call: T?): Boolean {
         if (!listening || !audioSent || resolution.isCompleted) return false

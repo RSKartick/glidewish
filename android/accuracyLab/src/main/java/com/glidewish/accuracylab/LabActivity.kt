@@ -1,12 +1,16 @@
 package com.glidewish.accuracylab
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.provider.OpenableColumns
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -36,6 +40,8 @@ class LabActivity : Activity() {
     private val rng = Random(8675309)
     private var running = false
     private var sequence = 0
+    private var chatFixture: ChatFixture? = null
+    private var attachmentChat: String? = null
 
     private class Counts {
         var correct = 0
@@ -56,31 +62,154 @@ class LabActivity : Activity() {
     }
 
     private fun hit(id: String) {
-        hits.add(id)
-        if (!running) {
-            status.text = "Input ${++sequence} · $id"
-            filesDir.resolve("manual.txt").appendText("$sequence $id\n")
+        if (running) {
+            hits.add(id)
+            return
         }
+        status.text = "Input ${++sequence} · $id"
+        filesDir.resolve("manual.txt").appendText("$sequence $id\n")
     }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        filesDir.resolve("manual.txt").appendText("Activity created at ${SystemClock.elapsedRealtime()} ms\n")
+        attachmentChat = state?.getString("attachmentChat")
+        val scenario = LabScenario.fromLaunch(
+            intent.getStringExtra("scenario"),
+            canvas = intent.getBooleanExtra("canvas", false),
+            requestCamera = intent.getBooleanExtra("requestCamera", false),
+            benchmark = intent.getBooleanExtra("benchmark", false),
+        )
+        if (scenario == null) {
+            showScenarioMenu()
+            return
+        }
+        if (scenario != LabScenario.EVENTS) {
+            filesDir.resolve("manual.txt").appendText("Activity created at ${SystemClock.elapsedRealtime()} ms · ${scenario.id}\n")
+        }
         status = TextView(this).apply {
             textSize = 18f
             setPadding(32, 12, 32, 12)
-            text = "Target Lab · ready"
+            text = scenario.label
         }
-        if (intent.getBooleanExtra("canvas", false)) {
-            showDrawingFixture()
+        when (scenario) {
+            LabScenario.CHATS -> {
+                chatFixture = ChatFixture(this, status, samples.chats, samples.files, ::hit, ::chooseDeviceFile)
+                    .also { it.show() }
+            }
+            LabScenario.MAIL -> MailFixture(this, status, samples.mail, ::hit).show()
+            LabScenario.SHOP -> ShopFixture(this, status, samples.shop, ::hit).show()
+            LabScenario.FILES -> FilesFixture(this, status, samples.files, ::hit).show()
+            LabScenario.EVENTS -> showEventLog()
+            LabScenario.GESTURES, LabScenario.BENCHMARK ->
+                showGestureFixture(runBenchmark = scenario == LabScenario.BENCHMARK && state == null)
+            LabScenario.CATALOG, LabScenario.CATALOG_DIALOG ->
+                CatalogFixture(this, status, searchInDialog = scenario == LabScenario.CATALOG_DIALOG,
+                    catalog = samples.catalog, record = ::hit)
+            LabScenario.DRAWING -> showDrawingFixture()
+            LabScenario.CALCULATOR -> CalculatorFixture(this, status, ::hit).show()
+            LabScenario.PERMISSION -> {
+                setContentView(status)
+                status.post { requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_REQUEST) }
+            }
+            LabScenario.EDGES -> showEdgeChecks()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun chooseDeviceFile(chat: String) {
+        if (attachmentChat != null) return
+        val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+        attachmentChat = chat
+        try {
+            startActivityForResult(picker, CHAT_ATTACHMENT_REQUEST)
+        } catch (_: android.content.ActivityNotFoundException) {
+            attachmentChat = null
+            hit("chat file picker unavailable")
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("attachmentChat", attachmentChat)
+        super.onSaveInstanceState(outState)
+    }
+
+    @Deprecated("Uses Activity's platform document picker callback.")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != CHAT_ATTACHMENT_REQUEST) return
+        val chat = attachmentChat
+        attachmentChat = null
+        val uri = data?.data
+        if (chat == null || resultCode != RESULT_OK || uri?.scheme != "content") {
+            hit("chat file picker cancelled")
             return
         }
-        if (intent.getBooleanExtra("requestCamera", false)) {
-            setContentView(status)
-            status.text = "Runtime permission fixture"
-            status.post { requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_REQUEST) }
-            return
+        val name = try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            }
+        } catch (_: RuntimeException) {
+            null
         }
+        chatFixture?.attachFromDevice(chat, name?.replace(Regex("\\p{Cntrl}"), " ")?.take(160)
+            ?.takeIf { it.isNotBlank() } ?: "Selected file", uri.toString())
+    }
+
+    @SuppressLint("SetTextI18n") // The test scripts refer to fixed lab control labels.
+    private fun showScenarioMenu() {
+        val views = WorkflowViews(this, TextView(this).apply { text = "Offline test fixtures" })
+        val menu = views.page(getString(R.string.target_lab))
+        val workflows = listOf(LabScenario.CHATS, LabScenario.MAIL, LabScenario.SHOP,
+            LabScenario.CATALOG, LabScenario.CATALOG_DIALOG, LabScenario.FILES)
+        val results = listOf(LabScenario.EVENTS, LabScenario.EDGES)
+        val sections = listOf("App workflows" to workflows,
+            "Control fixtures" to LabScenario.entries.filterNot { it in workflows || it in results },
+            "Results" to results)
+        for ((heading, scenarios) in sections) {
+            menu.addView(views.label(heading, 18f).apply { typeface = LabVisuals.heading })
+            for (scenario in scenarios) {
+                val palette = when (scenario) {
+                    LabScenario.CHATS -> LabSkin.CHAT
+                    LabScenario.MAIL -> LabSkin.MAIL
+                    LabScenario.SHOP -> LabSkin.SHOP
+                    LabScenario.CATALOG, LabScenario.CATALOG_DIALOG -> LabSkin.STORE
+                    LabScenario.FILES -> LabSkin.FILES
+                    else -> LabSkin.HOME
+                }
+                menu.addView(views.tile(scenario.label, scenario.description,
+                    art = LabVisuals.icon(this, palette.icon, palette.accent, palette.tint)) {
+                    startActivity(Intent(this, LabActivity::class.java).putExtra("scenario", scenario.id))
+                })
+            }
+        }
+        menu.addView(views.button("Reset sample data", ::confirmSampleReset))
+    }
+
+    private fun confirmSampleReset() {
+        AlertDialog.Builder(this).setTitle("Reset sample data")
+            .setMessage("Restore the sample conversations, mail, cart, catalog, and files?")
+            .setPositiveButton("Reset samples") { _, _ ->
+                samples = LabSession()
+                filesDir.resolve("manual.txt").appendText("Sample data reset\n")
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun showEventLog() {
+        val page = WorkflowViews(this, status).page("Recent fixture events")
+        val events = ArrayDeque<String>()
+        val file = filesDir.resolve("manual.txt")
+        if (file.exists()) file.forEachLine { line ->
+            if (events.size == 150) events.removeFirst()
+            events.addLast(line)
+        }
+        page.addView(TextView(this).apply {
+            text = if (events.isEmpty()) getString(R.string.no_events) else events.asReversed().joinToString("\n")
+            setTextIsSelectable(true)
+        })
+    }
+
+    private fun showGestureFixture(runBenchmark: Boolean) {
         board = FrameLayout(this)
         buttons = names.map { name ->
             Button(this).apply {
@@ -89,6 +218,14 @@ class LabActivity : Activity() {
                 isHapticFeedbackEnabled = false
                 isAllCaps = false
                 textSize = 13f
+                val palette = when (name) {
+                    "Blue", "Blue Jay", "Blueberry" -> LabSkin.STORE
+                    "Mint", "Pine" -> LabSkin.CHAT
+                    else -> LabSkin.SHOP
+                }
+                background = LabVisuals.pressable(this@LabActivity, palette.tint, 12, LabVisuals.border)
+                setTextColor(palette.accent)
+                typeface = LabVisuals.heading
                 setPadding(0, 0, 0, 0)
                 setOnClickListener { hit("tap $name") }
                 setOnLongClickListener { hit("hold $name"); true }
@@ -124,7 +261,7 @@ class LabActivity : Activity() {
         board.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> arrange() }
         board.post {
             arrange()
-            if (intent.getBooleanExtra("benchmark", false) && state == null) {
+            if (runBenchmark) {
                 running = true
                 filesDir.resolve("results.txt").writeText("running")
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -132,6 +269,18 @@ class LabActivity : Activity() {
                 board.postDelayed({ trial(0) }, 350)
             }
         }
+    }
+
+    private fun showEdgeChecks() {
+        val report = LabEdgeCases.report()
+        filesDir.resolve("edge-results.txt").writeText(report)
+        setContentView(ScrollView(this).apply {
+            addView(TextView(context).apply {
+                text = report
+                setPadding(24, 16, 24, 16)
+                setTextIsSelectable(true)
+            })
+        })
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
@@ -148,6 +297,8 @@ class LabActivity : Activity() {
     private fun showDrawingFixture() {
         val canvas = object : View(this) {
             private val lines = Path()
+            private val stroke = Path()
+            private var drawing = false
             private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.rgb(20, 80, 130)
                 strokeWidth = 6f
@@ -164,24 +315,42 @@ class LabActivity : Activity() {
 
             override fun onDraw(canvas: Canvas) {
                 canvas.drawPath(lines, ink)
+                if (drawing) canvas.drawPath(stroke, ink)
             }
 
             override fun performClick(): Boolean = super.performClick()
 
+            fun erase() {
+                lines.reset()
+                stroke.reset()
+                drawing = false
+                invalidate()
+                hit("canvas erased")
+            }
+
             override fun onTouchEvent(event: MotionEvent): Boolean {
                 when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> lines.moveTo(event.x, event.y)
-                    MotionEvent.ACTION_MOVE -> {
-                        for (index in 0 until event.historySize)
-                            lines.lineTo(event.getHistoricalX(index), event.getHistoricalY(index))
-                        lines.lineTo(event.x, event.y)
+                    MotionEvent.ACTION_DOWN -> {
+                        drawing = true
+                        stroke.reset()
+                        stroke.moveTo(event.x, event.y)
                     }
-                    MotionEvent.ACTION_UP -> {
-                        lines.lineTo(event.x, event.y)
+                    MotionEvent.ACTION_MOVE -> if (drawing) {
+                        for (index in 0 until event.historySize)
+                            stroke.lineTo(event.getHistoricalX(index), event.getHistoricalY(index))
+                        stroke.lineTo(event.x, event.y)
+                    }
+                    MotionEvent.ACTION_UP -> if (drawing) {
+                        stroke.lineTo(event.x, event.y)
+                        lines.addPath(stroke)
+                        drawing = false
                         performClick()
                         hit("stroke")
                     }
-                    MotionEvent.ACTION_CANCEL -> hit("interrupted stroke")
+                    MotionEvent.ACTION_CANCEL -> if (drawing) {
+                        drawing = false
+                        hit("interrupted stroke")
+                    }
                 }
                 invalidate()
                 return true
@@ -198,7 +367,11 @@ class LabActivity : Activity() {
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(status)
-            addView(touchOnly)
+            addView(WorkflowViews(this@LabActivity, status).row(touchOnly, Button(this@LabActivity).apply {
+                text = "Erase canvas"
+                isAllCaps = false
+                setOnClickListener { canvas.erase() }
+            }))
             addView(canvas, LinearLayout.LayoutParams(-1, 0, 1f))
         })
     }
@@ -294,5 +467,7 @@ class LabActivity : Activity() {
 
     private companion object {
         const val CAMERA_REQUEST = 7
+        const val CHAT_ATTACHMENT_REQUEST = 8
+        var samples = LabSession()
     }
 }
